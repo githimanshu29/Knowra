@@ -54,6 +54,7 @@ export interface CitationItem {
   sectionHeading: string | null;
   headingPath: string | null;
   sourceSnippet: string;
+  snippet?: string;
   relevanceScore: number;
 }
 

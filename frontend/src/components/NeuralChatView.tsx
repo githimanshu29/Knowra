@@ -168,7 +168,7 @@ export const NeuralChatView: React.FC = () => {
     dispatch(setActiveConversationId(convId));
     try {
       const data = await knowraApi.getConversation(convId);
-      const msgs = data.messages || data.conversation?.messages || [];
+      const msgs = data.messages || [];
       dispatch(setMessages(msgs));
     } catch (err) {
       console.error('Failed to load conversation messages:', err);
