@@ -1,19 +1,7 @@
-// React hooks and Lucide icons
+// Grounded Q&A workbench with collapsible history, smart scroll, SSE streaming popover, and citation verification
 import React, { useEffect, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  Bot,
-  CheckCircle2,
-  ExternalLink,
-  MessageSquare,
-  Plus,
-  Send,
-  Sparkles,
-  Trash2,
-  User,
-  Zap,
-} from 'lucide-react';
-// Redux typed hooks and slice actions
+import { KnowraMark } from '../assets/brand/KnowraMark.js';
+import { knowraApi, type DocumentItem } from '../services/api.js';
 import { useAppDispatch, useAppSelector } from '../store/index.js';
 import {
   addMessage,
@@ -27,39 +15,76 @@ import {
   startStreaming,
 } from '../store/slices/chatSlice.js';
 import { openAuthModal } from '../store/slices/uiSlice.js';
-// API service client and types
-import { knowraApi, type DocumentItem } from '../services/api.js';
+import { Badge } from './ui/Badge.js';
+import { Button } from './ui/Button.js';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from './ui/Dialog.js';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from './ui/DropdownMenu.js';
+import { Progress } from './ui/Progress.js';
+import { Skeleton } from './ui/Skeleton.js';
+import { Switch } from './ui/Switch.js';
+import {
+  AskIcon,
+  BlockedIcon,
+  CautionIcon,
+  DeleteIcon,
+  GroundedIcon,
+  ICON_STROKE,
+  NewChatIcon,
+  RetryIcon,
+  SendIcon,
+  SettingsIcon,
+  SidebarToggleIcon,
+} from './ui/icons.js';
 
-// Parses bold tags and in-text evidence tags into styled spans
+const EXAMPLE_PROMPTS = [
+  'What is our company policy on remote work stipends and travel approvals?',
+  'How does the Kubernetes cluster handle rolling deploys and automatic rollback?',
+  'Summarize quarterly executive bonus eligibility rules in the handbook.',
+];
+
+// Creates unique client-side message identifier outside render phase
+// returns: string
+function createMessageId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// Parses inline bold syntax and [Evidence N] markers into accessible superscript chips
 // returns: React.ReactNode
 function renderInlineMarkdown(text: string): React.ReactNode {
   const boldParts = text.split(/(\*\*[^*]+\*\*)/g);
   return boldParts.map((part, pIdx) => {
     if (part.startsWith('**') && part.endsWith('**')) {
-      const cleanBold = part.slice(2, -2);
-      return <strong key={pIdx} style={{ color: '#f8fafc', fontWeight: 600 }}>{cleanBold}</strong>;
+      return (
+        <strong key={pIdx} className="font-semibold text-fg">
+          {part.slice(2, -2)}
+        </strong>
+      );
     }
     const evidenceParts = part.split(/(\[Evidence\s+\d+\])/gi);
     return evidenceParts.map((subPart, sIdx) => {
-      if (/^\[Evidence\s+\d+\]$/i.test(subPart)) {
+      const match = /^\[Evidence\s+(\d+)\]$/i.exec(subPart);
+      if (match) {
         return (
-          <span
+          <sup
             key={sIdx}
-            style={{
-              display: 'inline-block',
-              background: 'rgba(0, 242, 254, 0.12)',
-              color: '#00f2fe',
-              padding: '1px 6px',
-              borderRadius: '4px',
-              fontSize: '0.74rem',
-              fontWeight: 600,
-              marginLeft: '4px',
-              marginRight: '2px',
-              border: '1px solid rgba(0, 242, 254, 0.3)',
-            }}
+            className="mx-0.5 inline-flex items-center justify-center rounded border border-accent/35 bg-accent-subtle px-1 py-0.5 font-mono text-[10px] leading-none font-semibold text-accent tabular-nums"
           >
-            {subPart}
-          </span>
+            {match[1]}
+          </sup>
         );
       }
       return subPart;
@@ -67,7 +92,7 @@ function renderInlineMarkdown(text: string): React.ReactNode {
   });
 }
 
-// Converts markdown headings, lists, and breaks into structured React components
+// Converts markdown blocks into structured typographic React nodes capped to readable measure
 // returns: React.ReactNode
 function renderFormattedMarkdown(rawText: string): React.ReactNode {
   if (!rawText) return null;
@@ -77,54 +102,65 @@ function renderFormattedMarkdown(rawText: string): React.ReactNode {
     const trimmed = line.trim();
     if (trimmed.startsWith('#### ')) {
       return (
-        <h4 key={idx} style={{ fontSize: '0.94rem', fontWeight: 700, color: '#38bdf8', marginTop: '12px', marginBottom: '6px' }}>
+        <h4 key={idx} className="mt-3 mb-1.5 text-sm font-semibold text-fg">
           {renderInlineMarkdown(trimmed.slice(5))}
         </h4>
       );
     }
     if (trimmed.startsWith('### ')) {
       return (
-        <h3 key={idx} style={{ fontSize: '1.05rem', fontWeight: 700, color: '#f8fafc', marginTop: '14px', marginBottom: '8px', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: '4px' }}>
+        <h3 key={idx} className="mt-4 mb-1.5 border-b border-border pb-1 text-base font-semibold text-fg">
           {renderInlineMarkdown(trimmed.slice(4))}
         </h3>
       );
     }
     if (trimmed.startsWith('## ')) {
       return (
-        <h2 key={idx} style={{ fontSize: '1.16rem', fontWeight: 700, color: '#00f2fe', marginTop: '16px', marginBottom: '8px' }}>
+        <h2 key={idx} className="mt-4 mb-2 text-lg font-semibold text-fg">
           {renderInlineMarkdown(trimmed.slice(3))}
         </h2>
       );
     }
     if (trimmed === '---') {
-      return <hr key={idx} style={{ border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '12px 0' }} />;
+      return <hr key={idx} className="my-3 border-border" />;
     }
     if (trimmed.startsWith('* ') || trimmed.startsWith('- ')) {
       return (
-        <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', marginLeft: '8px', marginBottom: '4px' }}>
-          <span style={{ color: '#00f2fe', fontSize: '0.7rem', marginTop: '4px' }}>●</span>
-          <div style={{ flex: 1, fontSize: '0.9rem', lineHeight: 1.6 }}>
+        <div key={idx} className="mb-1.5 flex items-start gap-2 pl-2">
+          <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-accent" aria-hidden="true" />
+          <div className="min-w-0 flex-1 text-sm leading-relaxed text-fg">
             {renderInlineMarkdown(trimmed.slice(2))}
           </div>
         </div>
       );
     }
     if (!trimmed) {
-      return <div key={idx} style={{ height: '6px' }} />;
+      return <div key={idx} className="h-2" />;
     }
     return (
-      <p key={idx} style={{ margin: '0 0 6px 0', fontSize: '0.9rem', lineHeight: 1.6 }}>
+      <p key={idx} className="mb-2 text-sm leading-relaxed text-fg last:mb-0">
         {renderInlineMarkdown(line)}
       </p>
     );
   });
 }
 
-// Neural RAG investigation canvas with multi-turn sidebar, token streaming, and citation chips
+// Computes user initials for message attribution
+// returns: string
+function getInitials(fullName?: string | null, email?: string | null): string {
+  const source = (fullName || email || 'U').trim();
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+// Ask workbench implementing 100dvh fluid layout, responsive history drawer, and verification telemetry
 // returns: React.JSX.Element
 export const NeuralChatView: React.FC = () => {
   const dispatch = useAppDispatch();
-  const { isAuthenticated } = useAppSelector((state) => state.auth);
+  const { isAuthenticated, user } = useAppSelector((state) => state.auth);
   const {
     conversations,
     activeConversationId,
@@ -137,51 +173,76 @@ export const NeuralChatView: React.FC = () => {
   const [inputQuery, setInputQuery] = useState('');
   const [useStreaming, setUseStreaming] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [lastFailedQuery, setLastFailedQuery] = useState<string | null>(null);
   const [availableDocs, setAvailableDocs] = useState<DocumentItem[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string>('all');
-  const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // Auto-scrolls message canvas to bottom
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
+  const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isAtBottomRef = useRef(true);
+
+  const userInitials = getInitials(user?.fullName, user?.email);
+
+  const handleScrollViewport = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isAtBottomRef.current = distanceFromBottom < 64;
   };
 
   useEffect(() => {
-    scrollToBottom();
+    const el = scrollContainerRef.current;
+    if (!el || !isAtBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
   }, [messages, streamingText]);
 
-  // Loads conversation list and indexed documents on mount or auth change
   useEffect(() => {
-    if (isAuthenticated) {
-      knowraApi.getConversations()
-        .then((convs) => dispatch(setConversations(convs)))
-        .catch((err) => console.error('Failed to load conversations:', err));
-
-      knowraApi.getDocuments()
-        .then((docs) => setAvailableDocs(docs.filter((d) => d.status === 'READY')))
-        .catch((err) => console.error('Failed to load scoped documents:', err));
-    }
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    Promise.all([knowraApi.getConversations(), knowraApi.getDocuments()])
+      .then(([convs, docs]) => {
+        if (cancelled) return;
+        dispatch(setConversations(convs));
+        setAvailableDocs(docs.filter((d) => d.status === 'READY'));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error('Failed to load workspace chat context:', err);
+        setChatError('Could not load conversation history. Try refreshing.');
+      })
+      .finally(() => {
+        if (!cancelled) setIsHistoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isAuthenticated, dispatch]);
 
-  // Selects an existing conversation and loads messages
   const handleSelectConversation = async (convId: string) => {
+    setChatError(null);
     dispatch(setActiveConversationId(convId));
+    setMobileHistoryOpen(false);
     try {
       const data = await knowraApi.getConversation(convId);
-      const msgs = data.messages || [];
-      dispatch(setMessages(msgs));
+      dispatch(setMessages(data.messages || []));
+      isAtBottomRef.current = true;
     } catch (err) {
       console.error('Failed to load conversation messages:', err);
+      setChatError('Failed to load conversation thread.');
     }
   };
 
-  // Creates a new clean conversation session
   const handleNewInvestigation = () => {
+    setChatError(null);
     dispatch(setActiveConversationId(null));
     dispatch(setMessages([]));
+    setMobileHistoryOpen(false);
   };
 
-  // Deletes a conversation
   const handleDeleteConversation = async (e: React.MouseEvent, convId: string) => {
     e.stopPropagation();
     try {
@@ -192,13 +253,13 @@ export const NeuralChatView: React.FC = () => {
       }
     } catch (err) {
       console.error('Failed to delete conversation:', err);
+      setChatError('Could not delete conversation.');
     }
   };
 
-  // Dispatches query to RAG pipeline via streaming or sync call
   const handleSendQuery = async (queryText?: string) => {
-    const textToSend = queryText || inputQuery;
-    if (!textToSend.trim() || isSubmitting || isStreaming) return;
+    const textToSend = (queryText ?? inputQuery).trim();
+    if (!textToSend || isSubmitting || isStreaming) return;
 
     if (!isAuthenticated) {
       dispatch(openAuthModal('login'));
@@ -206,14 +267,15 @@ export const NeuralChatView: React.FC = () => {
     }
 
     const docIdToSend = selectedDocId !== 'all' ? selectedDocId : undefined;
-
     setInputQuery('');
+    setChatError(null);
+    setLastFailedQuery(null);
     setIsSubmitting(true);
+    isAtBottomRef.current = true;
 
-    const userMessageId = `user-${Date.now()}`;
     dispatch(
       addMessage({
-        id: userMessageId,
+        id: createMessageId('user'),
         conversationId: activeConversationId || '',
         role: 'user',
         content: textToSend,
@@ -222,46 +284,77 @@ export const NeuralChatView: React.FC = () => {
     );
 
     if (useStreaming) {
-      // Stream tokens via Server-Sent Events
       dispatch(startStreaming());
-
       try {
-        await knowraApi.streamQuery(textToSend, activeConversationId || undefined, {
-          onToken: (token) => {
-            dispatch(appendStreamToken(token));
+        await knowraApi.streamQuery(
+          textToSend,
+          activeConversationId || undefined,
+          {
+            onToken: (token) => {
+              dispatch(appendStreamToken(token));
+            },
+            onCitations: (citations, score, _isGrounded, warning) => {
+              dispatch(setStreamCitations({ citations, groundingScore: score, warning }));
+            },
+            onDone: (newConvId) => {
+              dispatch(
+                finalizeStream({
+                  id: createMessageId('asst'),
+                  conversationId: newConvId,
+                })
+              );
+              if (!activeConversationId && newConvId) {
+                dispatch(setActiveConversationId(newConvId));
+                knowraApi.getConversations().then((c) => dispatch(setConversations(c))).catch(() => {});
+              }
+              setIsSubmitting(false);
+            },
+            onError: (errMsg) => {
+              dispatch(setStreamCitations({ citations: [], groundingScore: 0, warning: errMsg }));
+              dispatch(appendStreamToken(`\n\nStream interrupted: ${errMsg}`));
+              dispatch(
+                finalizeStream({
+                  id: createMessageId('asst'),
+                  conversationId: activeConversationId || '',
+                })
+              );
+              setChatError(errMsg);
+              setLastFailedQuery(textToSend);
+              setIsSubmitting(false);
+            },
           },
-          onCitations: (citations, score, _isGrounded, warning) => {
-            dispatch(setStreamCitations({ citations, groundingScore: score, warning }));
-          },
-          onDone: (newConvId) => {
-            dispatch(finalizeStream({ id: `asst-${Date.now()}`, conversationId: newConvId }));
-            if (!activeConversationId && newConvId) {
-              dispatch(setActiveConversationId(newConvId));
-              knowraApi.getConversations().then((c) => dispatch(setConversations(c)));
-            }
-            setIsSubmitting(false);
-          },
-          onError: (errMsg) => {
-            dispatch(setStreamCitations({ citations: [], groundingScore: 0, warning: errMsg }));
-            dispatch(appendStreamToken(`\n\n[Error: ${errMsg}]`));
-            dispatch(finalizeStream({ id: `asst-${Date.now()}`, conversationId: activeConversationId || '' }));
-            setIsSubmitting(false);
-          },
-        }, docIdToSend);
+          docIdToSend
+        );
       } catch (err: unknown) {
         console.error('Streaming request failed:', err);
-        dispatch(setStreamCitations({ citations: [], groundingScore: 0, warning: 'Network connection error' }));
-        dispatch(appendStreamToken('\n\n[Network connection error occurred]'));
-        dispatch(finalizeStream({ id: `asst-${Date.now()}`, conversationId: activeConversationId || '' }));
+        dispatch(
+          setStreamCitations({
+            citations: [],
+            groundingScore: 0,
+            warning: 'Network connection error',
+          })
+        );
+        dispatch(appendStreamToken('\n\nNetwork error while streaming response.'));
+        dispatch(
+          finalizeStream({
+            id: createMessageId('asst'),
+            conversationId: activeConversationId || '',
+          })
+        );
+        setChatError('Connection dropped while streaming. Retry your question.');
+        setLastFailedQuery(textToSend);
         setIsSubmitting(false);
       }
     } else {
-      // Synchronous JSON response
       try {
-        const response = await knowraApi.querySync(textToSend, activeConversationId || undefined, docIdToSend);
+        const response = await knowraApi.querySync(
+          textToSend,
+          activeConversationId || undefined,
+          docIdToSend
+        );
         dispatch(
           addMessage({
-            id: `asst-${Date.now()}`,
+            id: createMessageId('asst'),
             conversationId: response.conversationId,
             role: 'assistant',
             content: response.answer,
@@ -275,443 +368,471 @@ export const NeuralChatView: React.FC = () => {
         );
         if (!activeConversationId && response.conversationId) {
           dispatch(setActiveConversationId(response.conversationId));
-          knowraApi.getConversations().then((c) => dispatch(setConversations(c)));
+          knowraApi.getConversations().then((c) => dispatch(setConversations(c))).catch(() => {});
         }
       } catch (err: unknown) {
-        console.error('Sync query failed:', err);
+        const msg = (err as { response?: { data?: { message?: string; error?: string } } })
+          ?.response?.data;
+        setChatError(msg?.message || msg?.error || 'Query failed. Please retry.');
+        setLastFailedQuery(textToSend);
       } finally {
         setIsSubmitting(false);
       }
     }
   };
 
-  return (
-    <div style={{
-      display: 'grid',
-      gridTemplateColumns: '280px 1fr',
-      gap: '20px',
-      height: 'calc(100vh - 120px)',
-    }}>
-      <aside className="glass-panel" style={{
-        display: 'flex',
-        flexDirection: 'column',
-        padding: '16px',
-        overflow: 'hidden',
-        background: 'rgba(12, 17, 30, 0.75)',
-      }}>
-        <button
+  // Renders conversation list inside both desktop sidebar and mobile sheet
+  const renderHistoryList = () => (
+    <div className="flex h-full flex-col">
+      <div className="border-b border-border p-3">
+        <Button
+          variant="primary"
+          size="md"
           onClick={handleNewInvestigation}
-          className="btn-primary"
-          style={{ width: '100%', marginBottom: '16px', padding: '10px 14px', fontSize: '0.84rem' }}
+          className="w-full justify-center"
         >
-          <Plus size={16} />
-          <span>New Investigation</span>
-        </button>
+          <NewChatIcon size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <span>New thread</span>
+        </Button>
+      </div>
 
-        <div style={{
-          fontSize: '0.72rem',
-          color: 'var(--text-tertiary)',
-          fontWeight: 700,
-          letterSpacing: '0.06em',
-          marginBottom: '8px',
-          paddingLeft: '6px',
-        }}>
-          RECENT INVESTIGATIONS
-        </div>
+      <div className="px-3 pt-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">
+        History
+      </div>
 
-        <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          {conversations.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '32px 12px', color: 'var(--text-tertiary)', fontSize: '0.8rem' }}>
-              No previous chat history found. Start a new grounded inquiry.
-            </div>
-          ) : (
-            conversations.map((conv) => {
-              const isSelected = activeConversationId === conv.id;
-              return (
-                <div
-                  key={conv.id}
+      <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-1">
+        {isHistoryLoading ? (
+          <div className="space-y-2 p-1">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-10 w-full" />
+          </div>
+        ) : conversations.length === 0 ? (
+          <p className="px-2 py-6 text-center text-xs text-fg-muted">
+            No saved threads yet. Ask a question to create one.
+          </p>
+        ) : (
+          conversations.map((conv) => {
+            const isSelected = activeConversationId === conv.id;
+            return (
+              <div
+                key={conv.id}
+                className={[
+                  'group flex items-center justify-between gap-1 rounded-md border px-2 py-1 transition-colors duration-150',
+                  isSelected
+                    ? 'border-accent/35 bg-accent-subtle text-fg'
+                    : 'border-transparent hover:bg-surface-hover text-fg-muted',
+                ].join(' ')}
+              >
+                <button
+                  type="button"
                   onClick={() => handleSelectConversation(conv.id)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '10px 12px',
-                    borderRadius: 'var(--radius-md)',
-                    cursor: 'pointer',
-                    background: isSelected ? 'rgba(0, 242, 254, 0.12)' : 'rgba(255, 255, 255, 0.02)',
-                    border: isSelected ? '1px solid rgba(0, 242, 254, 0.3)' : '1px solid transparent',
-                    color: isSelected ? '#f8fafc' : 'var(--text-secondary)',
-                    transition: 'all var(--transition-fast)',
-                  }}
+                  className="flex min-h-[40px] min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-inherit focus-visible:outline-2 focus-visible:outline-accent rounded cursor-pointer"
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', overflow: 'hidden' }}>
-                    <MessageSquare size={14} color={isSelected ? '#00f2fe' : 'var(--text-tertiary)'} style={{ flexShrink: 0 }} />
-                    <span style={{ fontSize: '0.82rem', whiteSpace: 'nowrap', textOverflow: 'ellipsis', overflow: 'hidden' }}>
-                      {conv.title || 'Untitled Session'}
+                  <AskIcon
+                    size={14}
+                    strokeWidth={ICON_STROKE}
+                    className={isSelected ? 'text-accent shrink-0' : 'text-fg-subtle shrink-0'}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">{conv.title || 'Untitled thread'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => handleDeleteConversation(e, conv.id)}
+                  aria-label={`Delete thread ${conv.title || 'Untitled'}`}
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded text-fg-subtle hover:bg-blocked-bg hover:text-blocked focus-visible:outline-2 focus-visible:outline-accent cursor-pointer"
+                >
+                  <DeleteIcon size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div
+      className={[
+        'grid gap-4 h-[calc(100dvh-10rem)] md:h-[calc(100dvh-6.5rem)] min-h-[440px]',
+        desktopSidebarOpen ? 'lg:grid-cols-[280px_minmax(0,1fr)]' : 'lg:grid-cols-1',
+      ].join(' ')}
+    >
+      {/* Desktop collapsible history sidebar (1024px+) */}
+      {desktopSidebarOpen && (
+        <aside
+          aria-label="Conversation history"
+          className="hidden lg:flex flex-col overflow-hidden rounded-lg border border-border bg-surface"
+        >
+          {renderHistoryList()}
+        </aside>
+      )}
+
+      {/* Mobile & tablet history drawer (<1024px) */}
+      <Dialog open={mobileHistoryOpen} onOpenChange={setMobileHistoryOpen}>
+        <DialogContent
+          variant="left-drawer"
+          closeLabel="Close conversation history"
+          className="p-0"
+        >
+          <div className="border-b border-border px-4 py-3.5 pr-12">
+            <DialogTitle className="text-sm font-semibold text-fg">
+              Conversations
+            </DialogTitle>
+            <DialogDescription className="text-xs text-fg-muted">
+              Select a previous thread or start a new one.
+            </DialogDescription>
+          </div>
+          <div className="flex-1 min-h-0 overflow-hidden">{renderHistoryList()}</div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Main Chat Canvas */}
+      <section className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-surface">
+        {/* Workbench Subheader */}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2 sm:px-4">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="lg:hidden">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setMobileHistoryOpen(true)}
+                aria-label="Open conversation history"
+              >
+                <SidebarToggleIcon size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                <span>History</span>
+              </Button>
+            </div>
+
+            <div className="hidden lg:block">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setDesktopSidebarOpen((prev) => !prev)}
+                aria-label={desktopSidebarOpen ? 'Collapse history sidebar' : 'Expand history sidebar'}
+                aria-expanded={desktopSidebarOpen}
+              >
+                <SidebarToggleIcon size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                <span>{desktopSidebarOpen ? 'Hide history' : 'History'}</span>
+              </Button>
+            </div>
+
+            <span className="hidden sm:inline text-xs text-fg-subtle truncate">
+              {selectedDocId === 'all'
+                ? `Searching all ${availableDocs.length} ready documents`
+                : 'Scoped to selected document'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="secondary" size="sm" aria-label="Query settings">
+                  <SettingsIcon size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  <span>{useStreaming ? 'Streaming' : 'Standard'}</span>
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-64 p-2">
+                <DropdownMenuLabel className="px-2 py-1 text-xs font-semibold text-fg">
+                  Response delivery
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <div className="flex items-center justify-between gap-3 px-2 py-2">
+                  <label htmlFor="sse-stream-switch" className="text-xs text-fg cursor-pointer">
+                    <span className="block font-medium">Token streaming (SSE)</span>
+                    <span className="block text-[11px] text-fg-muted">
+                      Stream tokens before citation checks
                     </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    title="Delete Investigation"
-                    onClick={(e) => handleDeleteConversation(e, conv.id)}
-                    className="btn-ghost"
-                    style={{
-                      padding: '4px',
-                      border: 'none',
-                      background: 'transparent',
-                      opacity: 0.6,
-                      cursor: 'pointer',
-                      color: 'var(--text-tertiary)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      borderRadius: '4px',
-                    }}
-                    onMouseEnter={(e) => {
-                      e.currentTarget.style.opacity = '1';
-                      e.currentTarget.style.color = '#ef4444';
-                    }}
-                    onMouseLeave={(e) => {
-                      e.currentTarget.style.opacity = '0.6';
-                      e.currentTarget.style.color = 'var(--text-tertiary)';
-                    }}
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                  </label>
+                  <Switch
+                    id="sse-stream-switch"
+                    checked={useStreaming}
+                    onCheckedChange={setUseStreaming}
+                  />
                 </div>
-              );
-            })
-          )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
         </div>
-      </aside>
 
-      <section className="glass-panel" style={{
-        display: 'flex',
-        flexDirection: 'column',
-        position: 'relative',
-        overflow: 'hidden',
-        background: 'rgba(10, 15, 28, 0.7)',
-      }}>
-        <div style={{ flex: 1, overflowY: 'auto', padding: '24px 28px', display: 'flex', flexDirection: 'column', gap: '24px' }}>
+        {/* Scrollable Message Canvas */}
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScrollViewport}
+          className="flex-1 overflow-y-auto px-3 py-4 sm:px-6 sm:py-6 space-y-6"
+        >
+          {chatError && (
+            <div
+              role="alert"
+              className="mx-auto flex max-w-[72ch] items-center justify-between gap-3 rounded-md border border-blocked/35 bg-blocked-bg px-3.5 py-2.5 text-xs text-blocked"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <BlockedIcon size={15} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />
+                <span className="truncate">{chatError}</span>
+              </div>
+              {lastFailedQuery && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => handleSendQuery(lastFailedQuery)}
+                >
+                  <RetryIcon size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  <span>Retry</span>
+                </Button>
+              )}
+            </div>
+          )}
+
           {messages.length === 0 && !isStreaming ? (
-            <div style={{
-              margin: 'auto',
-              maxWidth: '620px',
-              textAlign: 'center',
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-            }}>
-              <div style={{
-                width: '64px',
-                height: '64px',
-                borderRadius: '20px',
-                background: 'linear-gradient(135deg, rgba(0, 242, 254, 0.2), rgba(168, 85, 247, 0.2))',
-                border: '1px solid rgba(0, 242, 254, 0.4)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                boxShadow: '0 0 30px rgba(0, 242, 254, 0.3)',
-                marginBottom: '18px',
-              }}>
-                <Sparkles size={30} color="#00f2fe" />
+            <div className="mx-auto flex max-w-[60ch] flex-col justify-center py-6 sm:py-12">
+              <div className="flex items-center gap-2.5 text-accent mb-3">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-surface-sunken">
+                  <KnowraMark size={18} />
+                </span>
+                <span className="font-mono text-xs font-medium text-fg-muted">
+                  Hybrid RRF (k=60) + Citation Verification
+                </span>
               </div>
 
-              <h2 style={{ fontSize: '1.6rem', color: '#fff', marginBottom: '8px' }}>
-                Enterprise Knowledge Intelligence Studio
-              </h2>
-              <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '28px', lineHeight: 1.6 }}>
-                Ask anything grounded in enterprise truth. Knowra retrieves chunks with dual-branch hybrid search, expands to parent context, and verifies numbers before answering.
+              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-fg text-balance">
+                Ask across tenant documents
+              </h1>
+              <p className="mt-2 text-sm leading-relaxed text-fg-muted">
+                Every claim is checked against retrieved parent sections with numerical verification
+                and role-based access enforcement.
               </p>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', width: '100%' }}>
-                {[
-                  { title: 'Remote Work Policy', query: 'What is our company general policy on remote work?' },
-                  { title: 'Kubernetes Infrastructure', query: 'How does our Kubernetes production cluster deploy with ArgoCD?' },
-                  { title: 'Executive Payroll Guidelines', query: 'What is the quarterly bonus structure for executive compensation?' },
-                ].map((item, idx) => (
+              <div className="mt-6 overflow-hidden rounded-lg border border-border bg-surface-sunken divide-y divide-border">
+                {EXAMPLE_PROMPTS.map((promptText, idx) => (
                   <button
                     key={idx}
-                    onClick={() => handleSendQuery(item.query)}
-                    className="glass-panel"
-                    style={{
-                      padding: '14px',
-                      textAlign: 'left',
-                      cursor: 'pointer',
-                      border: '1px solid var(--border-subtle)',
-                      background: 'rgba(255, 255, 255, 0.02)',
-                      transition: 'all var(--transition-fast)',
-                    }}
+                    type="button"
+                    onClick={() => handleSendQuery(promptText)}
+                    className="flex min-h-[48px] w-full items-center justify-between gap-3 px-4 py-3 text-left text-sm text-fg hover:bg-surface-hover transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-accent cursor-pointer"
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
-                      <Zap size={14} color="#00f2fe" />
-                      <span style={{ fontSize: '0.82rem', fontWeight: 600, color: '#f8fafc' }}>
-                        {item.title}
-                      </span>
-                    </div>
-                    <p style={{ fontSize: '0.74rem', color: 'var(--text-tertiary)', lineHeight: 1.4 }}>
-                      {item.query}
-                    </p>
+                    <span className="min-w-0 flex-1">{promptText}</span>
+                    <SendIcon
+                      size={15}
+                      strokeWidth={ICON_STROKE}
+                      className="rotate-45 text-fg-subtle shrink-0"
+                      aria-hidden="true"
+                    />
                   </button>
                 ))}
               </div>
             </div>
           ) : (
-            <>
-              {messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: msg.role === 'user' ? 'flex-end' : 'flex-start',
-                    gap: '6px',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>
-                    {msg.role === 'user' ? (
-                      <>
-                        <span>YOU</span>
-                        <User size={13} color="#00f2fe" />
-                      </>
-                    ) : (
-                      <>
-                        <Bot size={14} color="#a855f7" />
-                        <span>KNOWRA INTELLIGENCE</span>
-                      </>
-                    )}
-                  </div>
+            <div className="mx-auto max-w-[72ch] space-y-6">
+              {messages.map((msg) => {
+                const isUser = msg.role === 'user';
+                const groundingScore =
+                  typeof msg.metadata?.groundingScore === 'number'
+                    ? msg.metadata.groundingScore
+                    : null;
+                const scorePct =
+                  groundingScore !== null ? Math.round(groundingScore * 100) : null;
+                const isVerified = groundingScore !== null && groundingScore >= 0.6;
 
-                  <div
-                    className="glass-panel"
-                    style={{
-                      maxWidth: '82%',
-                      padding: '16px 20px',
-                      background: msg.role === 'user'
-                        ? 'linear-gradient(135deg, rgba(0, 242, 254, 0.12), rgba(79, 172, 254, 0.08))'
-                        : 'rgba(16, 23, 40, 0.75)',
-                      border: msg.role === 'user'
-                        ? '1px solid rgba(0, 242, 254, 0.3)'
-                        : '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-lg)',
-                      fontSize: '0.92rem',
-                      lineHeight: 1.6,
-                      color: '#f8fafc',
-                    }}
-                  >
-                    {msg.role === 'user' ? (
-                      <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>
-                    ) : (
-                      <div>{renderFormattedMarkdown(msg.content)}</div>
-                    )}
+                return (
+                  <article key={msg.id} className="space-y-2">
+                    <div className="flex items-center gap-2 text-xs text-fg-subtle">
+                      {isUser ? (
+                        <>
+                          <span className="inline-flex h-5 w-5 items-center justify-center rounded bg-surface-sunken border border-border font-mono text-[10px] font-semibold text-fg">
+                            {userInitials}
+                          </span>
+                          <span className="font-medium text-fg-muted">You</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-border bg-surface-sunken text-accent">
+                            <KnowraMark size={13} />
+                          </span>
+                          <span className="font-medium text-fg">Knowra</span>
+                        </>
+                      )}
+                    </div>
 
-                    {msg.role === 'assistant' && (
-                      <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle)' }}>
-                        {msg.metadata && typeof msg.metadata.groundingScore === 'number' && (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
-                            {msg.metadata.groundingScore >= 0.6 ? (
-                              <span className="badge badge-grounded">
-                                <CheckCircle2 size={12} />
-                                {Math.round(msg.metadata.groundingScore * 100)}% Verified Grounded
-                              </span>
-                            ) : (
-                              <span className="badge badge-warning">
-                                <AlertTriangle size={12} />
-                                Grounding Warning: Unverified Claims
-                              </span>
-                            )}
-                          </div>
-                        )}
+                    <div
+                      className={[
+                        'rounded-lg border px-4 py-3.5 max-w-[72ch]',
+                        isUser
+                          ? 'border-accent/30 bg-accent-subtle text-fg'
+                          : 'border-border bg-surface-sunken text-fg',
+                      ].join(' ')}
+                    >
+                      {isUser ? (
+                        <div className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                          {msg.content}
+                        </div>
+                      ) : (
+                        <div className="break-words">{renderFormattedMarkdown(msg.content)}</div>
+                      )}
 
-                        {msg.citations && msg.citations.length > 0 && (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                            {msg.citations.map((c, cIdx) => (
-                              <button
-                                key={cIdx}
-                                onClick={() => dispatch(openEvidenceDrawer(c))}
-                                className="glass-pill"
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '6px',
-                                  padding: '4px 10px',
-                                  fontSize: '0.74rem',
-                                  color: '#38bdf8',
-                                  border: '1px solid rgba(56, 189, 248, 0.3)',
-                                  background: 'rgba(56, 189, 248, 0.08)',
-                                  cursor: 'pointer',
-                                  transition: 'all var(--transition-fast)',
-                                }}
-                              >
-                                <ExternalLink size={12} />
-                                <span>[{cIdx + 1}] {c.documentTitle || 'Source Doc'}</span>
-                                {c.pageNumber && <span style={{ opacity: 0.7 }}>p.{c.pageNumber}</span>}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))}
+                      {!isUser && (groundingScore !== null || (msg.citations && msg.citations.length > 0)) && (
+                        <div className="mt-4 space-y-3 border-t border-border pt-3">
+                          {groundingScore !== null && scorePct !== null && (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-[180px] flex-1 max-w-xs">
+                                <span className="text-[11px] font-medium text-fg-muted">
+                                  Grounding
+                                </span>
+                                <Progress
+                                  value={scorePct}
+                                  className="h-1.5 flex-1"
+                                  indicatorClassName={
+                                    isVerified ? 'bg-grounded' : 'bg-caution'
+                                  }
+                                />
+                                <span className="font-mono text-xs font-semibold text-fg tabular-nums">
+                                  {scorePct}%
+                                </span>
+                              </div>
+                              <Badge variant={isVerified ? 'grounded' : 'caution'}>
+                                {isVerified ? (
+                                  <GroundedIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                                ) : (
+                                  <CautionIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                                )}
+                                <span>{isVerified ? 'Verified' : 'Partial grounding'}</span>
+                              </Badge>
+                            </div>
+                          )}
+
+                          {msg.citations && msg.citations.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {msg.citations.map((citation, cIdx) => (
+                                <button
+                                  key={cIdx}
+                                  type="button"
+                                  onClick={() => dispatch(openEvidenceDrawer(citation))}
+                                  className="inline-flex min-h-[36px] md:min-h-[28px] items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-1 text-xs text-fg hover:border-accent hover:text-accent transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-accent cursor-pointer"
+                                >
+                                  <sup className="font-mono text-[10px] font-semibold text-accent tabular-nums">
+                                    {cIdx + 1}
+                                  </sup>
+                                  <span className="max-w-[180px] truncate font-medium">
+                                    {citation.documentTitle || 'Source document'}
+                                  </span>
+                                  {citation.pageNumber !== null && citation.pageNumber !== undefined && (
+                                    <span className="font-mono text-[11px] text-fg-subtle tabular-nums">
+                                      p.{citation.pageNumber}
+                                    </span>
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
 
               {isStreaming && (
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '6px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>
-                    <Bot size={14} color="#a855f7" />
-                    <span>KNOWRA INTELLIGENCE (STREAMING)</span>
+                <article
+                  aria-live="polite"
+                  aria-label="Streaming response"
+                  className="space-y-2"
+                >
+                  <div className="flex items-center gap-2 text-xs text-fg-subtle">
+                    <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-border bg-surface-sunken text-accent">
+                      <KnowraMark size={13} />
+                    </span>
+                    <span className="font-medium text-fg">Knowra — retrieving & streaming…</span>
                   </div>
 
-                  <div className="glass-panel" style={{
-                    maxWidth: '82%',
-                    padding: '16px 20px',
-                    background: 'rgba(16, 23, 40, 0.75)',
-                    border: '1px solid rgba(0, 242, 254, 0.35)',
-                    borderRadius: 'var(--radius-lg)',
-                    fontSize: '0.92rem',
-                    lineHeight: 1.6,
-                    color: '#f8fafc',
-                  }}>
-                    <div>
+                  <div className="rounded-lg border border-accent/40 bg-surface-sunken px-4 py-3.5 max-w-[72ch]">
+                    <div className="break-words">
                       {renderFormattedMarkdown(streamingText)}
-                      <span className="typing-cursor" />
+                      <span className="streaming-caret" aria-hidden="true" />
                     </div>
 
                     {streamingCitations.length > 0 && (
-                      <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid var(--border-subtle)', display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                        {streamingCitations.map((c, idx) => (
+                      <div className="mt-3 flex flex-wrap gap-1.5 border-t border-border pt-3">
+                        {streamingCitations.map((citation, idx) => (
                           <button
                             key={idx}
-                            onClick={() => dispatch(openEvidenceDrawer(c))}
-                            className="glass-pill"
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '6px',
-                              padding: '4px 10px',
-                              fontSize: '0.74rem',
-                              color: '#38bdf8',
-                              border: '1px solid rgba(56, 189, 248, 0.3)',
-                              cursor: 'pointer',
-                            }}
+                            type="button"
+                            onClick={() => dispatch(openEvidenceDrawer(citation))}
+                            className="inline-flex min-h-[36px] md:min-h-[28px] items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-1 text-xs text-fg hover:border-accent cursor-pointer"
                           >
-                            <ExternalLink size={12} />
-                            <span>[{idx + 1}] {c.documentTitle}</span>
+                            <sup className="font-mono text-[10px] font-semibold text-accent tabular-nums">
+                              {idx + 1}
+                            </sup>
+                            <span className="max-w-[180px] truncate">{citation.documentTitle}</span>
                           </button>
                         ))}
                       </div>
                     )}
                   </div>
-                </div>
+                </article>
               )}
-            </>
+            </div>
           )}
-          <div ref={messagesEndRef} />
         </div>
 
-        <div style={{
-          padding: '16px 24px',
-          borderTop: '1px solid var(--border-subtle)',
-          background: 'rgba(7, 11, 20, 0.85)',
-          backdropFilter: 'blur(16px)',
-        }}>
+        {/* Sticky Composer */}
+        <div className="shrink-0 border-t border-border bg-surface p-3 sm:px-4 sm:py-3">
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              handleSendQuery();
+              void handleSendQuery();
             }}
-            style={{ display: 'flex', alignItems: 'center', gap: '12px' }}
+            className="mx-auto flex max-w-[72ch] flex-col gap-2"
           >
-            <button
-              type="button"
-              onClick={() => setUseStreaming(!useStreaming)}
-              className="glass-pill"
-              title={useStreaming ? 'Streaming mode active: word-by-word real-time output' : 'Synchronous mode: complete answer returned together'}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                padding: '8px 14px',
-                fontSize: '0.76rem',
-                cursor: 'pointer',
-                transition: 'all var(--transition-fast)',
-                background: useStreaming
-                  ? 'linear-gradient(135deg, rgba(0, 242, 254, 0.18), rgba(168, 85, 247, 0.18))'
-                  : 'rgba(255, 255, 255, 0.03)',
-                borderColor: useStreaming ? 'rgba(0, 242, 254, 0.55)' : 'rgba(255, 255, 255, 0.08)',
-                color: useStreaming ? '#00f2fe' : 'var(--text-tertiary)',
-                boxShadow: useStreaming ? '0 0 16px rgba(0, 242, 254, 0.3)' : 'none',
-              }}
-            >
-              <Zap
-                size={14}
-                color={useStreaming ? '#00f2fe' : 'var(--text-tertiary)'}
-                fill={useStreaming ? '#00f2fe' : 'none'}
-              />
-              <span
-                style={{
-                  width: '6px',
-                  height: '6px',
-                  borderRadius: '50%',
-                  background: useStreaming ? '#00f2fe' : 'rgba(255, 255, 255, 0.3)',
-                  boxShadow: useStreaming ? '0 0 8px #00f2fe' : 'none',
-                  display: 'inline-block',
-                }}
-              />
-              <span style={{ fontWeight: 600 }}>
-                {useStreaming ? 'Stream: ON (SSE)' : 'Stream: OFF (Sync)'}
-              </span>
-            </button>
-
             {availableDocs.length > 0 && (
-              <select
-                value={selectedDocId}
-                onChange={(e) => setSelectedDocId(e.target.value)}
-                className="glass-pill"
-                title="Filter retrieval context by specific document or search all tenant documents"
-                style={{
-                  padding: '8px 12px',
-                  fontSize: '0.76rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  background: selectedDocId !== 'all' ? 'rgba(56, 189, 248, 0.15)' : 'rgba(255, 255, 255, 0.03)',
-                  borderColor: selectedDocId !== 'all' ? 'rgba(56, 189, 248, 0.4)' : 'rgba(255, 255, 255, 0.08)',
-                  color: selectedDocId !== 'all' ? '#38bdf8' : 'var(--text-secondary)',
-                  outline: 'none',
-                }}
-              >
-                <option value="all" style={{ background: '#0a0f1c', color: '#f8fafc' }}>
-                  Scope: All Documents ({availableDocs.length})
-                </option>
-                {availableDocs.map((doc) => (
-                  <option key={doc.id} value={doc.id} style={{ background: '#0a0f1c', color: '#f8fafc' }}>
-                    Doc: {doc.filename}
+              <div className="flex items-center gap-2">
+                <label htmlFor="doc-scope-select" className="text-xs font-medium text-fg-subtle shrink-0">
+                  Scope:
+                </label>
+                <select
+                  id="doc-scope-select"
+                  value={selectedDocId}
+                  onChange={(e) => setSelectedDocId(e.target.value)}
+                  className="min-h-[34px] max-w-full sm:max-w-[300px] truncate rounded-md border border-border bg-surface-sunken px-2.5 py-1 text-xs text-fg focus-visible:outline-2 focus-visible:outline-accent"
+                >
+                  <option value="all" className="bg-surface text-fg">
+                    All ready documents ({availableDocs.length})
                   </option>
-                ))}
-              </select>
+                  {availableDocs.map((doc) => (
+                    <option key={doc.id} value={doc.id} className="bg-surface text-fg">
+                      {doc.filename}
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
 
-            <input
-              type="text"
-              value={inputQuery}
-              onChange={(e) => setInputQuery(e.target.value)}
-              placeholder="Ask anything grounded in internal documents (e.g. Leave policy, cluster specs)..."
-              disabled={isSubmitting || isStreaming}
-              className="glass-input"
-              style={{ flex: 1, padding: '12px 18px', fontSize: '0.9rem' }}
-            />
-
-            <button
-              type="submit"
-              disabled={!inputQuery.trim() || isSubmitting || isStreaming}
-              className="btn-primary"
-              style={{ padding: '12px 20px', borderRadius: 'var(--radius-md)' }}
-            >
-              <Send size={16} />
-              <span>Investigate</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <label htmlFor="ask-query-input" className="sr-only">
+                Ask a question grounded in your workspace documents
+              </label>
+              <input
+                id="ask-query-input"
+                type="text"
+                autoComplete="off"
+                value={inputQuery}
+                onChange={(e) => setInputQuery(e.target.value)}
+                placeholder="Ask across your tenant documents…"
+                disabled={isSubmitting || isStreaming}
+                className="min-h-[44px] min-w-0 flex-1 rounded-md border border-border bg-surface-sunken px-3.5 py-2 text-base text-fg placeholder:text-fg-subtle focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
+              />
+              <Button
+                type="submit"
+                variant="primary"
+                size="md"
+                disabled={!inputQuery.trim() || isSubmitting || isStreaming}
+                aria-label="Send query"
+                className="shrink-0"
+              >
+                <SendIcon size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                <span className="hidden sm:inline">Ask</span>
+              </Button>
+            </div>
           </form>
         </div>
       </section>

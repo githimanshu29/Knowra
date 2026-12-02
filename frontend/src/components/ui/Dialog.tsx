@@ -17,13 +17,13 @@ export interface DialogContentProps extends RadixDialog.DialogContentProps {
 
 const variantLayoutClasses: Record<NonNullable<DialogContentProps['variant']>, string> = {
   modal:
-    'fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[calc(100%-24px)] max-w-[480px] max-h-[90dvh] rounded-lg border border-border bg-surface p-6 overflow-y-auto',
+    'fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[calc(100%-24px)] max-w-[480px] max-h-[90dvh] rounded-lg border border-border bg-surface p-6 overflow-y-auto overscroll-contain',
   'responsive-sheet':
-    'fixed inset-x-0 bottom-0 md:inset-auto md:left-1/2 md:top-1/2 md:-translate-x-1/2 md:-translate-y-1/2 w-full md:w-[calc(100%-32px)] md:max-w-[520px] max-h-[92dvh] rounded-t-xl md:rounded-lg border-t md:border border-border bg-surface p-5 md:p-6 overflow-y-auto pb-[calc(20px+env(safe-area-inset-bottom))] md:pb-6',
+    'fixed inset-x-0 bottom-0 md:inset-auto md:left-1/2 md:top-1/2 md:-translate-x-1/2 md:-translate-y-1/2 w-full md:w-[calc(100%-32px)] md:max-w-[520px] max-h-[92dvh] rounded-t-xl md:rounded-lg border-t md:border border-border bg-surface p-5 md:p-6 overflow-y-auto overscroll-contain pb-[calc(20px+env(safe-area-inset-bottom))] md:pb-6',
   'side-sheet':
-    'fixed inset-x-0 bottom-0 lg:inset-y-0 lg:left-auto lg:right-0 w-full lg:max-w-[480px] max-h-[88dvh] lg:max-h-none lg:h-full rounded-t-xl lg:rounded-none border-t lg:border-t-0 lg:border-l border-border bg-surface flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)] lg:pb-0',
+    'fixed inset-x-0 bottom-0 lg:inset-y-0 lg:left-auto lg:right-0 w-full lg:max-w-[480px] max-h-[88dvh] lg:max-h-none lg:h-full rounded-t-xl lg:rounded-none border-t lg:border-t-0 lg:border-l border-border bg-surface flex flex-col overflow-hidden overscroll-contain pb-[env(safe-area-inset-bottom)] lg:pb-0',
   'left-drawer':
-    'fixed inset-y-0 left-0 w-[min(320px,88vw)] h-full border-r border-border bg-surface flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]',
+    'fixed inset-y-0 left-0 w-[min(320px,88vw)] h-full border-r border-border bg-surface flex flex-col overflow-hidden overscroll-contain pb-[env(safe-area-inset-bottom)]',
 };
 
 // Accessible dialog portal with theme-matched backdrop scrim and focus trapping
@@ -46,7 +46,7 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
         <RadixDialog.Content
           ref={ref}
           className={[
-            'z-50 text-fg shadow-lg focus-visible:outline-none',
+            'z-50 text-fg shadow-lg focus-visible:outline-2 focus-visible:outline-accent',
             'transition-[transform,opacity] duration-200 ease-out',
             variantLayoutClasses[variant],
             className,

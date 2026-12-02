@@ -1,20 +1,13 @@
-// React hooks and Lucide icons
+// Retrieval evaluation snapshot dashboard with tabular metrics, stacked latency bar, and RRF table
 import React, { useState } from 'react';
+import { Badge } from './ui/Badge.js';
 import {
-  Activity,
-  ArrowRight,
-  BarChart3,
-  CheckCircle2,
-  Cpu,
-  Database,
-  Layers,
-  Search,
-  ShieldCheck,
-  Zap,
-} from 'lucide-react';
+  ArrowRightIcon,
+  EvaluationIcon,
+  GroundedIcon,
+  ICON_STROKE,
+} from './ui/icons.js';
 
-// TypeScript Concept: Interface
-// Structure representing a simulated hybrid retrieval candidate
 interface RetrievalCandidate {
   id: string;
   chunkTitle: string;
@@ -25,498 +18,284 @@ interface RetrievalCandidate {
   parentExpanded: boolean;
 }
 
-// Enterprise retrieval telemetry and benchmarking dashboard
+const SNAPSHOT_META = {
+  label: 'Snapshot from rag-evaluation.test.ts & db-integration-rbac.test.ts, run on 2026-11-21',
+  suiteCount: '168 passing tests across 8 Vitest suites',
+  rrfK: 60,
+} as const;
+
+// 4-tile grid divides evenly across 1 (mobile), 2 (tablet), and 4 (desktop) columns without orphans
+const SNAPSHOT_METRICS = [
+  {
+    label: 'Recall@1 (role-scoped eval)',
+    value: '100%',
+    detail: 'Target chunk ranked #1 across Engineering & HR integration queries',
+  },
+  {
+    label: 'Mean Reciprocal Rank (MRR)',
+    value: '1.00',
+    detail: '1 / rank_first across labeled PostgreSQL integration queries',
+  },
+  {
+    label: 'Cross-tenant & RBAC leaks',
+    value: '0.0%',
+    detail: 'Dual-tenant compound WHERE + ACL checks returned 0 unauthorized chunks',
+  },
+  {
+    label: 'Safe abstention precision',
+    value: '100%',
+    detail: 'Zero-evidence queries abstain cleanly in rag-evaluation.test.ts',
+  },
+];
+
+const LATENCY_STAGES = [
+  { name: 'Query embedding', timeMs: 82, pct: 22, barClass: 'bg-accent' },
+  { name: 'Hybrid Postgres (HNSW + GIN)', timeMs: 34, pct: 9, barClass: 'bg-grounded' },
+  { name: 'RRF fusion (k=60)', timeMs: 4, pct: 1, barClass: 'bg-fg' },
+  { name: 'Reranker stage', timeMs: 95, pct: 25, barClass: 'bg-caution' },
+  { name: 'Parent chunk expansion', timeMs: 14, pct: 4, barClass: 'bg-fg-muted' },
+  { name: 'LLM first token (TTFT)', timeMs: 145, pct: 39, barClass: 'bg-blocked' },
+];
+
+const SAMPLE_CANDIDATES: RetrievalCandidate[] = [
+  {
+    id: 'c-1',
+    chunkTitle: 'Employee Stock Option Plan (ESOP) Vesting Schedule — Sec. 4.2',
+    denseRank: 1,
+    sparseRank: 2,
+    denseScore: 0.892,
+    sparseScore: 0.741,
+    parentExpanded: true,
+  },
+  {
+    id: 'c-2',
+    chunkTitle: 'Corporate Governance Policy — Clause 9.1 Board Quorum',
+    denseRank: 3,
+    sparseRank: 1,
+    denseScore: 0.764,
+    sparseScore: 0.852,
+    parentExpanded: true,
+  },
+  {
+    id: 'c-3',
+    chunkTitle: 'Infrastructure Runbook — PostgreSQL Connection Pool Limits',
+    denseRank: 2,
+    sparseRank: 5,
+    denseScore: 0.811,
+    sparseScore: 0.512,
+    parentExpanded: false,
+  },
+  {
+    id: 'c-4',
+    chunkTitle: 'Vendor Procurement Compliance — Master Service Agreements',
+    denseRank: 4,
+    sparseRank: 4,
+    denseScore: 0.698,
+    sparseScore: 0.623,
+    parentExpanded: false,
+  },
+];
+
+// Computes RRF consensus score
+// returns: number
+function computeRrfScore(denseRank: number, sparseRank: number, k: number): number {
+  return 1 / (k + denseRank) + 1 / (k + sparseRank);
+}
+
+// Retrieval evaluation snapshot dashboard with honest static labeling and tabular numerals
 // returns: React.JSX.Element
 export const TelemetryView: React.FC = () => {
-  // Constant k for Reciprocal Rank Fusion
-  const rrfK = 60;
-
-  // Selected sample candidate for deep dive inspection
   const [selectedCandidateId, setSelectedCandidateId] = useState<string>('c-1');
 
-  // Benchmark metrics from real PostgreSQL 18.6 with pgvector 0.8.6 verification suite
-  const benchmarkMetrics = [
-    {
-      label: 'Recall@1 (Top-1 Match)',
-      value: '100%',
-      subtext: '5 of 5 golden test queries retrieved target chunk at position 1',
-      trend: '+0% error',
-      accent: '#00f2fe',
-    },
-    {
-      label: 'Mean Reciprocal Rank (MRR)',
-      value: '1.00',
-      subtext: 'Target chunk position index = 1 across all evaluation suites',
-      trend: 'Optimal (1.0)',
-      accent: '#34d399',
-    },
-    {
-      label: 'Cross-Tenant Leakage',
-      value: '0.0%',
-      subtext: 'Strict SQL tenant_id WHERE filters prevent cross-organization access',
-      trend: 'Zero breaches',
-      accent: '#38bdf8',
-    },
-    {
-      label: 'Cross-Role RBAC Leakage',
-      value: '0.0%',
-      subtext: 'Engineers cannot see HR salary chunks; zero access violations',
-      trend: 'Zero violations',
-      accent: '#a855f7',
-    },
-    {
-      label: 'Safe Abstention Rate',
-      value: '100%',
-      subtext: 'Out-of-domain questions refused honestly without hallucination',
-      trend: 'Honest boundary',
-      accent: '#fbbf24',
-    },
-  ];
-
-  // Pipeline latency breakdown
-  const latencyStages = [
-    { name: 'Dense Embedding (text-embedding-3-small)', timeMs: 82, pct: 22, color: '#00f2fe' },
-    { name: 'Parallel Postgres Query (Dense + GIN)', timeMs: 34, pct: 9, color: '#34d399' },
-    { name: 'Reciprocal Rank Fusion (k=60)', timeMs: 4, pct: 1, color: '#a855f7' },
-    { name: 'Cross-Encoder Re-ranker (Cohere/BGE)', timeMs: 95, pct: 25, color: '#f59e0b' },
-    { name: 'Parent Context Expansion (200t to 800t)', timeMs: 14, pct: 4, color: '#38bdf8' },
-    { name: 'LLM Streaming Time to First Token (TTFT)', timeMs: 145, pct: 39, color: '#ec4899' },
-  ];
-
-  // Simulated candidates in hybrid pool demonstrating RRF fusion
-  const candidates: RetrievalCandidate[] = [
-    {
-      id: 'c-1',
-      chunkTitle: 'Employee Stock Option Plan (ESOP) Vesting Schedule Section 4.2',
-      denseRank: 1,
-      sparseRank: 2,
-      denseScore: 0.892,
-      sparseScore: 0.741,
-      parentExpanded: true,
-    },
-    {
-      id: 'c-2',
-      chunkTitle: 'Corporate Governance Policy Clause 9.1: Board Voting Quorum',
-      denseRank: 3,
-      sparseRank: 1,
-      denseScore: 0.764,
-      sparseScore: 0.852,
-      parentExpanded: true,
-    },
-    {
-      id: 'c-3',
-      chunkTitle: 'IT Infrastructure Security: PostgreSQL Connection Pool Limits',
-      denseRank: 2,
-      sparseRank: 5,
-      denseScore: 0.811,
-      sparseScore: 0.512,
-      parentExpanded: false,
-    },
-    {
-      id: 'c-4',
-      chunkTitle: 'Vendor Procurement Compliance: Master Service Agreements',
-      denseRank: 4,
-      sparseRank: 4,
-      denseScore: 0.698,
-      sparseScore: 0.623,
-      parentExpanded: false,
-    },
-  ];
-
-  // Calculate RRF score using standard formula
-  const computeRrfScore = (denseRank: number, sparseRank: number): number => {
-    const denseRrf = 1 / (rrfK + denseRank);
-    const sparseRrf = 1 / (rrfK + sparseRank);
-    return denseRrf + sparseRrf;
-  };
-
-  const selectedCandidate = candidates.find((c) => c.id === selectedCandidateId) || candidates[0];
-  const selectedRrfScore = computeRrfScore(selectedCandidate.denseRank, selectedCandidate.sparseRank);
+  const selectedCandidate =
+    SAMPLE_CANDIDATES.find((c) => c.id === selectedCandidateId) || SAMPLE_CANDIDATES[0];
+  const selectedRrfScore = computeRrfScore(
+    selectedCandidate.denseRank,
+    selectedCandidate.sparseRank,
+    SNAPSHOT_META.rrfK
+  );
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-      <div className="glass-panel" style={{
-        padding: '24px 28px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        flexWrap: 'wrap',
-        gap: '16px',
-        background: 'linear-gradient(135deg, rgba(0, 242, 254, 0.08), rgba(168, 85, 247, 0.05))',
-        border: '1px solid rgba(0, 242, 254, 0.25)',
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          <div style={{
-            width: '48px',
-            height: '48px',
-            borderRadius: '14px',
-            background: 'rgba(0, 242, 254, 0.15)',
-            border: '1px solid rgba(0, 242, 254, 0.35)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            boxShadow: '0 0 25px rgba(0, 242, 254, 0.2)',
-          }}>
-            <Activity size={26} color="#00f2fe" />
-          </div>
-          <div>
-            <h2 style={{ fontSize: '1.4rem', color: '#fff', fontWeight: 700 }}>
-              Retrieval Telemetry & Benchmarking
-            </h2>
-            <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-              Verified metrics from live Neon PostgreSQL 18.6 with pgvector 0.8.6 and dual-branch RRF evaluation.
-            </p>
-          </div>
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-fg">
+            Evaluation
+          </h1>
+          <p className="mt-1 text-sm text-fg-muted">{SNAPSHOT_META.label}</p>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <span className="badge badge-grounded" style={{ padding: '6px 14px', fontSize: '0.78rem' }}>
-            <Database size={13} />
-            PGVECTOR 0.8.6 CONNECTED
-          </span>
-          <span className="glass-pill" style={{ padding: '6px 14px', fontSize: '0.78rem', color: '#38bdf8' }}>
-            <Cpu size={13} style={{ display: 'inline', marginRight: '6px' }} />
-            RRF FUSION: k=60
-          </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="neutral">
+            <EvaluationIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <span>Static test snapshot</span>
+          </Badge>
+          <Badge variant="grounded" className="font-mono">
+            {SNAPSHOT_META.suiteCount}
+          </Badge>
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '14px' }}>
-        {benchmarkMetrics.map((item, idx) => (
-          <div
-            key={idx}
-            className="glass-panel"
-            style={{
-              padding: '18px 20px',
-              background: 'rgba(12, 17, 30, 0.75)',
-              display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'space-between',
-              gap: '12px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ fontSize: '0.76rem', color: 'var(--text-tertiary)', fontWeight: 500 }}>
-                {item.label}
-              </span>
-              <span style={{ fontSize: '0.72rem', color: item.accent, fontWeight: 600 }}>
-                {item.trend}
-              </span>
+      {/* Evenly divisible 4-column metric strip (1 / 2 / 4 cols) */}
+      <section aria-label="Snapshot retrieval metrics" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {SNAPSHOT_METRICS.map((item, idx) => (
+          <div key={idx} className="rounded-lg border border-border bg-surface p-4 space-y-2">
+            <div className="text-xs font-medium text-fg-muted">{item.label}</div>
+            <div className="font-mono text-2xl font-semibold tracking-tight text-fg tabular-nums">
+              {item.value}
             </div>
-
-            <div>
-              <div style={{ fontSize: '1.85rem', fontWeight: 700, color: '#fff', letterSpacing: '-0.02em' }}>
-                {item.value}
-              </div>
-              <p style={{ fontSize: '0.72rem', color: 'var(--text-tertiary)', marginTop: '4px', lineHeight: 1.4 }}>
-                {item.subtext}
-              </p>
-            </div>
+            <p className="text-xs leading-relaxed text-fg-subtle">{item.detail}</p>
           </div>
         ))}
-      </div>
+      </section>
 
-      <div className="glass-panel" style={{ padding: '26px', background: 'rgba(11, 16, 28, 0.85)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
+      {/* Stacked Horizontal Latency Bar + Legend */}
+      <section className="rounded-lg border border-border bg-surface p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Zap size={18} color="#00f2fe" />
-              <h3 style={{ fontSize: '1.15rem', color: '#fff', fontWeight: 700 }}>
-                Dual-Branch Hybrid Retrieval Architecture
-              </h3>
-            </div>
-            <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
-              Cosine distance and full-text GIN search execute concurrently within a single multi-tenant SQL query.
+            <h2 className="text-sm font-semibold text-fg">
+              Pipeline latency budget (illustrative trace)
+            </h2>
+            <p className="mt-0.5 text-xs text-fg-muted">
+              Stage-by-stage timing breakdown from query receipt to first SSE token (~374 ms total).
             </p>
           </div>
-
-          <div className="glass-pill" style={{ padding: '6px 14px', fontSize: '0.76rem', fontFamily: 'monospace', color: '#a855f7' }}>
-            RRF Formula: Score = 1/(60 + r_dense) + 1/(60 + r_sparse)
-          </div>
+          <span className="font-mono text-xs font-semibold text-fg tabular-nums">374 ms</span>
         </div>
 
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-          gap: '16px',
-          marginBottom: '24px',
-        }}>
-          <div style={{
-            background: 'rgba(0, 242, 254, 0.04)',
-            border: '1px solid rgba(0, 242, 254, 0.2)',
-            borderRadius: 'var(--radius-md)',
-            padding: '18px',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-              <div style={{
-                width: '32px',
-                height: '32px',
-                borderRadius: '8px',
-                background: 'rgba(0, 242, 254, 0.15)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}>
-                <Database size={16} color="#00f2fe" />
-              </div>
-              <div>
-                <h4 style={{ fontSize: '0.92rem', color: '#fff', fontWeight: 600 }}>Branch A: Dense Vector</h4>
-                <span style={{ fontSize: '0.72rem', color: '#00f2fe' }}>pgvector HNSW Cosine (&lt;=&gt;)</span>
-              </div>
-            </div>
-            <p style={{ fontSize: '0.76rem', color: 'var(--text-tertiary)', lineHeight: 1.5 }}>
-              1536-dimensional embeddings generated with OpenAI text-embedding-3-small. Matches semantic meaning and conceptual synonyms even when exact keywords differ.
-            </p>
-          </div>
-
-          <div style={{
-            background: 'rgba(52, 211, 153, 0.04)',
-            border: '1px solid rgba(52, 211, 153, 0.2)',
-            borderRadius: 'var(--radius-md)',
-            padding: '18px',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-              <div style={{
-                width: '32px',
-                height: '32px',
-                borderRadius: '8px',
-                background: 'rgba(52, 211, 153, 0.15)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}>
-                <Search size={16} color="#34d399" />
-              </div>
-              <div>
-                <h4 style={{ fontSize: '0.92rem', color: '#fff', fontWeight: 600 }}>Branch B: Sparse Keyword</h4>
-                <span style={{ fontSize: '0.72rem', color: '#34d399' }}>PostgreSQL tsvector + GIN</span>
-              </div>
-            </div>
-            <p style={{ fontSize: '0.76rem', color: 'var(--text-tertiary)', lineHeight: 1.5 }}>
-              websearch_to_tsquery combined with prefix OR queries against GIN index. Guarantees 100% recall on technical acronyms, alphanumeric IDs, and policy numbers.
-            </p>
-          </div>
-
-          <div style={{
-            background: 'rgba(168, 85, 247, 0.04)',
-            border: '1px solid rgba(168, 85, 247, 0.2)',
-            borderRadius: 'var(--radius-md)',
-            padding: '18px',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-              <div style={{
-                width: '32px',
-                height: '32px',
-                borderRadius: '8px',
-                background: 'rgba(168, 85, 247, 0.15)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}>
-                <Layers size={16} color="#a855f7" />
-              </div>
-              <div>
-                <h4 style={{ fontSize: '0.92rem', color: '#fff', fontWeight: 600 }}>Parent Context Expansion</h4>
-                <span style={{ fontSize: '0.72rem', color: '#a855f7' }}>Child (200t) to Parent (800t)</span>
-              </div>
-            </div>
-            <p style={{ fontSize: '0.76rem', color: 'var(--text-tertiary)', lineHeight: 1.5 }}>
-              Precision matching happens on granular 200-token child chunks. On retrieval, system expands to the 800-token parent chunk for rich contextual synthesis.
-            </p>
-          </div>
+        <div
+          role="img"
+          aria-label="Stacked horizontal latency distribution across 6 retrieval stages totaling 374ms"
+          className="flex h-3.5 w-full overflow-hidden rounded-full border border-border bg-surface-sunken"
+        >
+          {LATENCY_STAGES.map((stage, idx) => {
+            const widthVar = { '--segment-pct': `${stage.pct}%` } as React.CSSProperties;
+            return (
+              <div
+                key={idx}
+                style={widthVar}
+                title={`${stage.name}: ${stage.timeMs}ms (${stage.pct}%)`}
+                className={`segment-fill h-full ${stage.barClass}`}
+              />
+            );
+          })}
         </div>
 
-        <div>
-          <h4 style={{ fontSize: '0.94rem', color: '#fff', fontWeight: 600, marginBottom: '12px' }}>
-            Live RRF Candidate Scoring &amp; Parent Resolution
-          </h4>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {candidates.map((cand) => {
-              const rrf = computeRrfScore(cand.denseRank, cand.sparseRank);
-              const isSelected = cand.id === selectedCandidateId;
-
-              return (
-                <div
-                  key={cand.id}
-                  onClick={() => setSelectedCandidateId(cand.id)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '12px 18px',
-                    borderRadius: 'var(--radius-md)',
-                    background: isSelected ? 'rgba(0, 242, 254, 0.08)' : 'rgba(255, 255, 255, 0.02)',
-                    border: isSelected ? '1px solid rgba(0, 242, 254, 0.35)' : '1px solid rgba(255, 255, 255, 0.05)',
-                    cursor: 'pointer',
-                    transition: 'all var(--transition-fast)',
-                    flexWrap: 'wrap',
-                    gap: '12px',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: 1, minWidth: '220px' }}>
-                    <span style={{
-                      fontFamily: 'monospace',
-                      fontSize: '0.8rem',
-                      color: isSelected ? '#00f2fe' : 'var(--text-tertiary)',
-                      fontWeight: 600,
-                    }}>
-                      {cand.id}
-                    </span>
-                    <span style={{ fontSize: '0.86rem', color: '#fff', fontWeight: 500 }}>
-                      {cand.chunkTitle}
-                    </span>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                    <span style={{ fontSize: '0.76rem', color: 'var(--text-tertiary)' }}>
-                      Dense Rank: <strong style={{ color: '#00f2fe' }}>#{cand.denseRank}</strong>
-                    </span>
-                    <span style={{ fontSize: '0.76rem', color: 'var(--text-tertiary)' }}>
-                      Sparse Rank: <strong style={{ color: '#34d399' }}>#{cand.sparseRank}</strong>
-                    </span>
-                    <span className="glass-pill" style={{
-                      fontFamily: 'monospace',
-                      fontSize: '0.78rem',
-                      color: '#a855f7',
-                      padding: '4px 10px',
-                    }}>
-                      RRF: {rrf.toFixed(4)}
-                    </span>
-                    {cand.parentExpanded && (
-                      <span className="badge badge-grounded" style={{ fontSize: '0.7rem' }}>
-                        Parent Swapped
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div style={{
-            marginTop: '16px',
-            padding: '16px 20px',
-            background: 'rgba(6, 10, 18, 0.75)',
-            border: '1px solid rgba(255, 255, 255, 0.06)',
-            borderRadius: 'var(--radius-md)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '14px',
-          }}>
-            <div>
-              <span style={{ fontSize: '0.72rem', color: 'var(--text-tertiary)', letterSpacing: '0.04em' }}>
-                FUSED MATHEMATICAL RESOLUTION ({selectedCandidate.id}):
-              </span>
-              <div style={{ fontFamily: 'monospace', fontSize: '0.84rem', color: '#e2e8f0', marginTop: '4px' }}>
-                1 / (60 + {selectedCandidate.denseRank}) + 1 / (60 + {selectedCandidate.sparseRank}) = {selectedRrfScore.toFixed(5)}
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <ShieldCheck size={16} color="#34d399" />
-              <span style={{ fontSize: '0.76rem', color: '#34d399' }}>
-                Tenant Isolation Verified: SQL parameter WHERE tenant_id = :uuid
-              </span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="glass-panel" style={{ padding: '26px', background: 'rgba(11, 16, 28, 0.85)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-          <BarChart3 size={18} color="#00f2fe" />
-          <h3 style={{ fontSize: '1.15rem', color: '#fff', fontWeight: 700 }}>
-            Query Pipeline Latency Profile
-          </h3>
-        </div>
-        <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '20px' }}>
-          Total end-to-end processing budget from question receipt to first streaming token: ~372ms.
-        </p>
-
-        <div style={{
-          height: '14px',
-          borderRadius: '7px',
-          background: 'rgba(255, 255, 255, 0.04)',
-          overflow: 'hidden',
-          display: 'flex',
-          marginBottom: '20px',
-        }}>
-          {latencyStages.map((stage, idx) => (
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {LATENCY_STAGES.map((stage, idx) => (
             <div
               key={idx}
-              title={`${stage.name}: ${stage.timeMs}ms (${stage.pct}%)`}
-              style={{
-                width: `${stage.pct}%`,
-                height: '100%',
-                background: stage.color,
-                transition: 'width 0.4s ease',
-              }}
-            />
-          ))}
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px' }}>
-          {latencyStages.map((stage, idx) => (
-            <div
-              key={idx}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '10px 14px',
-                borderRadius: 'var(--radius-sm)',
-                background: 'rgba(255, 255, 255, 0.02)',
-                border: '1px solid rgba(255, 255, 255, 0.04)',
-              }}
+              className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface-sunken px-3 py-2 text-xs"
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: stage.color }} />
-                <span style={{ fontSize: '0.78rem', color: '#e2e8f0' }}>{stage.name}</span>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className={`h-2.5 w-2.5 shrink-0 rounded-xs ${stage.barClass}`} aria-hidden="true" />
+                <span className="truncate text-fg-muted">{stage.name}</span>
               </div>
-              <span style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: stage.color, fontWeight: 600 }}>
-                {stage.timeMs}ms
+              <span className="font-mono font-semibold text-fg tabular-nums shrink-0">
+                {stage.timeMs} ms
               </span>
             </div>
           ))}
         </div>
-      </div>
+      </section>
 
-      <div className="glass-panel" style={{
-        padding: '16px 22px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        flexWrap: 'wrap',
-        gap: '12px',
-        background: 'rgba(6, 10, 18, 0.6)',
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <CheckCircle2 size={16} color="#34d399" />
-          <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-            PostgreSQL 18.6 with pgvector 0.8.6 live regression suite completed with zero warnings and zero hallucinations.
+      {/* RRF Candidate Fusion Table */}
+      <section className="rounded-lg border border-border bg-surface overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 sm:px-5">
+          <div>
+            <h2 className="text-sm font-semibold text-fg">
+              Reciprocal Rank Fusion (k=60) candidate scoring
+            </h2>
+            <p className="mt-0.5 text-xs text-fg-muted">
+              Select a candidate row to inspect its rank fusion calculation across dense HNSW and sparse PostgreSQL{' '}
+              <span className="font-mono">ts_rank_cd</span>.
+            </p>
+          </div>
+          <span className="font-mono text-xs text-fg-muted">
+            1/(60 + r_dense) + 1/(60 + r_lexical)
           </span>
         </div>
 
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-sm">
+            <thead className="border-b border-border bg-surface-sunken text-xs font-medium text-fg-subtle">
+              <tr>
+                <th className="px-4 py-2.5">Candidate chunk</th>
+                <th className="px-4 py-2.5">Dense rank</th>
+                <th className="px-4 py-2.5">Lexical rank</th>
+                <th className="px-4 py-2.5">RRF score</th>
+                <th className="px-4 py-2.5">Context</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {SAMPLE_CANDIDATES.map((cand) => {
+                const rrf = computeRrfScore(cand.denseRank, cand.sparseRank, SNAPSHOT_META.rrfK);
+                const isSelected = cand.id === selectedCandidateId;
+                return (
+                  <tr
+                    key={cand.id}
+                    className={
+                      isSelected
+                        ? 'bg-accent-subtle transition-colors'
+                        : 'hover:bg-surface-hover/50 transition-colors'
+                    }
+                  >
+                    <td className="px-4 py-3">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCandidateId(cand.id)}
+                        className="flex items-center gap-2 text-left text-sm font-medium text-fg focus-visible:outline-2 focus-visible:outline-accent rounded cursor-pointer"
+                      >
+                        <span className="font-mono text-xs text-accent shrink-0 whitespace-nowrap">{cand.id}</span>
+                        <span>{cand.chunkTitle}</span>
+                      </button>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-fg tabular-nums whitespace-nowrap">
+                      #{cand.denseRank} <span className="text-fg-subtle">({cand.denseScore.toFixed(3)})</span>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-fg tabular-nums whitespace-nowrap">
+                      #{cand.sparseRank} <span className="text-fg-subtle">({cand.sparseScore.toFixed(3)})</span>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs font-semibold text-fg tabular-nums whitespace-nowrap">
+                      {rrf.toFixed(5)}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <Badge variant={cand.parentExpanded ? 'grounded' : 'neutral'}>
+                        {cand.parentExpanded ? 'Parent expanded' : 'Leaf chunk'}
+                      </Badge>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-sunken px-4 py-3 sm:px-5 text-xs">
+          <div className="font-mono text-fg tabular-nums">
+            <span className="text-fg-subtle mr-2">{selectedCandidate.id}:</span>
+            1 / (60 + {selectedCandidate.denseRank}) + 1 / (60 + {selectedCandidate.sparseRank}) ={' '}
+            <strong className="text-accent">{selectedRrfScore.toFixed(5)}</strong>
+          </div>
+          <div className="inline-flex items-center gap-1.5 text-grounded">
+            <GroundedIcon size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <span>Tenant isolation enforced: WHERE tenant_id = $1</span>
+          </div>
+        </div>
+      </section>
+
+      <footer className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface px-4 py-3 text-xs text-fg-muted">
+        <span>PostgreSQL 16 (Neon) + pgvector HNSW + GIN tsvector</span>
         <a
           href="https://github.com/githimanshu29/Knowra"
           target="_blank"
           rel="noreferrer"
-          style={{
-            fontSize: '0.76rem',
-            color: '#00f2fe',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '4px',
-            textDecoration: 'none',
-          }}
+          className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
         >
-          <span>Knowra Core Architecture</span>
-          <ArrowRight size={12} />
+          <span>Source repository</span>
+          <ArrowRightIcon size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
         </a>
-      </div>
+      </footer>
     </div>
   );
 };

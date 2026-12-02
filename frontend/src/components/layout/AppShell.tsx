@@ -169,7 +169,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children, activeView }) => {
 
               <div className="hidden md:flex items-center gap-2">
                 <Button
-                  variant="ghost"
+                  variant="secondary"
                   size="md"
                   onClick={() => dispatch(openAuthModal('login'))}
                 >
@@ -185,16 +185,17 @@ export const AppShell: React.FC<AppShellProps> = ({ children, activeView }) => {
                 </Button>
               </div>
 
-              <Button
-                variant="secondary"
-                size="icon"
-                className="md:hidden"
-                aria-label="Open navigation menu"
-                aria-expanded={mobileMenuOpen}
-                onClick={() => setMobileMenuOpen(true)}
-              >
-                <MenuIcon size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
-              </Button>
+              <div className="md:hidden">
+                <Button
+                  variant="secondary"
+                  size="icon"
+                  aria-label="Open navigation menu"
+                  aria-expanded={mobileMenuOpen}
+                  onClick={() => setMobileMenuOpen(true)}
+                >
+                  <MenuIcon size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                </Button>
+              </div>
             </div>
           </div>
         </header>

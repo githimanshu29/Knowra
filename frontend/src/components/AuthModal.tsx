@@ -1,97 +1,124 @@
-// React hooks and Lucide icons
-import React, { useState } from 'react';
-import {
-  AlertCircle,
-  Building2,
-  CheckCircle2,
-  Lock,
-  Mail,
-  Sparkles,
-  User,
-  X,
-} from 'lucide-react';
-// Redux typed hooks and slice actions
+// Accessible authentication dialog (centered modal on desktop, sheet on mobile)
+import React, { useId, useState } from 'react';
+import { KnowraMark } from '../assets/brand/KnowraMark.js';
+import { knowraApi } from '../services/api.js';
 import { useAppDispatch, useAppSelector } from '../store/index.js';
 import { setCredentials, setTenantSlug } from '../store/slices/authSlice.js';
 import { closeAuthModal, setActiveView, setAuthModalTab } from '../store/slices/uiSlice.js';
-// API service wrapper
-import { knowraApi } from '../services/api.js';
+import { Button } from './ui/Button.js';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from './ui/Dialog.js';
+import { Tabs, TabsList, TabsTrigger } from './ui/Tabs.js';
+import {
+  BlockedIcon,
+  GroundedIcon,
+  ICON_STROKE,
+  PasswordHideIcon,
+  PasswordShowIcon,
+} from './ui/icons.js';
 
-// Executive authentication dialog with tenant switching and 1-click RBAC presets
-// returns: React.JSX.Element | null
+// Tenant login and registration dialog with accessible labels, password toggle, and RBAC presets
+// returns: React.JSX.Element
 export const AuthModal: React.FC = () => {
   const dispatch = useAppDispatch();
   const { isAuthModalOpen, authModalTab } = useAppSelector((state) => state.ui);
   const { tenantSlug } = useAppSelector((state) => state.auth);
 
-  // Form states
-  const [slug, setSlug] = useState(tenantSlug || 'test-corp');
+  const formId = useId();
+  const [slug, setSlug] = useState(tenantSlug === 'default-tenant' ? 'enterprise-corp' : tenantSlug || 'enterprise-corp');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [fullName, setFullName] = useState('');
   const [orgName, setOrgName] = useState('');
 
-  // Status feedback
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-  if (!isAuthModalOpen) return null;
+  // Validates form fields inline before API submission
+  const validateFields = (): boolean => {
+    const nextErrors: Record<string, string> = {};
+    if (authModalTab === 'register' && orgName.trim().length < 2) {
+      nextErrors.orgName = 'Enter an organization name (at least 2 characters).';
+    }
+    if (!/^[a-z0-9-]{2,}$/.test(slug.trim())) {
+      nextErrors.slug = 'Use lowercase letters, numbers, or hyphens (min 2 characters).';
+    }
+    if (authModalTab === 'register' && fullName.trim().length < 2) {
+      nextErrors.fullName = 'Enter your full name.';
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      nextErrors.email = 'Enter a valid work email address.';
+    }
+    if (password.length < 6) {
+      nextErrors.password = 'Password must be at least 6 characters.';
+    }
+    setFieldErrors(nextErrors);
+    return Object.keys(nextErrors).length === 0;
+  };
 
-  // Handles login submission
+  // Submits login credentials
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsLoading(true);
     setErrorMessage(null);
+    if (!validateFields()) return;
 
+    setIsLoading(true);
     try {
-      // res is an Object { token: string, user: UserProfile }
-      const res = await knowraApi.login(slug, email, password);
-      dispatch(setCredentials({ token: res.token, user: res.user, tenantSlug: slug }));
+      const res = await knowraApi.login(slug.trim(), email.trim(), password);
+      dispatch(setCredentials({ token: res.token, user: res.user, tenantSlug: slug.trim() }));
       dispatch(setActiveView('intelligence'));
       dispatch(closeAuthModal());
     } catch (err: unknown) {
       const errData = (err as { response?: { data?: { message?: string; error?: string } } })?.response?.data;
-      const msg = errData?.message || errData?.error;
-      setErrorMessage(msg || 'Authentication failed. Please verify credentials.');
+      setErrorMessage(errData?.message || errData?.error || 'Sign in failed. Verify tenant slug, email, and password.');
     } finally {
       setIsLoading(false);
     }
   };
 
-  // Handles tenant creation submission
+  // Submits new workspace creation
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsLoading(true);
     setErrorMessage(null);
+    if (!validateFields()) return;
 
+    setIsLoading(true);
     try {
+      const cleanSlug = slug.trim();
       const res = await knowraApi.registerTenant({
-        tenantName: orgName,
-        tenantSlug: slug,
-        adminEmail: email,
+        tenantName: orgName.trim(),
+        tenantSlug: cleanSlug,
+        adminEmail: email.trim(),
         adminPassword: password,
-        adminFullName: fullName,
+        adminFullName: fullName.trim(),
       });
 
-      setSuccessMessage('Organization workspace created! Connecting...');
-      dispatch(setCredentials({ token: res.token, user: res.user, tenantSlug: slug }));
+      setSuccessMessage('Workspace created. Signing in…');
+      dispatch(setCredentials({ token: res.token, user: res.user, tenantSlug: cleanSlug }));
       dispatch(setActiveView('intelligence'));
       setTimeout(() => {
+        setSuccessMessage(null);
         dispatch(closeAuthModal());
-      }, 700);
+      }, 600);
     } catch (err: unknown) {
       const errData = (err as { response?: { data?: { message?: string; error?: string } } })?.response?.data;
-      const msg = errData?.message || errData?.error;
-      setErrorMessage(msg || 'Registration failed. Check if slug or email exists.');
+      setErrorMessage(errData?.message || errData?.error || 'Workspace registration failed. Check whether the slug or email is already registered.');
     } finally {
       setIsLoading(false);
     }
   };
 
-  // 1-Click RBAC preset filler for rapid testing
+  // Fills demo RBAC test credentials
   const applyPreset = (presetRole: 'admin' | 'engineer' | 'hr') => {
     setSlug('enterprise-corp');
+    dispatch(setTenantSlug('enterprise-corp'));
     if (presetRole === 'admin') {
       setEmail('admin@testcorp.com');
       setPassword('admin123');
@@ -102,295 +129,262 @@ export const AuthModal: React.FC = () => {
       setEmail('hr@testcorp.com');
       setPassword('hr123');
     }
+    setFieldErrors({});
     setErrorMessage(null);
   };
 
+  const inputBaseClass =
+    'w-full min-h-[44px] md:min-h-[38px] rounded-md border border-border bg-surface-sunken px-3 py-2 text-base md:text-sm text-fg placeholder:text-fg-subtle focus-visible:outline-2 focus-visible:outline-accent transition-colors duration-150';
+
   return (
-    <div style={{
-      position: 'fixed',
-      inset: 0,
-      zIndex: 100,
-      background: 'rgba(4, 7, 14, 0.75)',
-      backdropFilter: 'blur(16px)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      padding: '20px',
-    }}>
-      <div className="glass-panel" style={{
-        width: '100%',
-        maxWidth: '480px',
-        background: 'rgba(12, 18, 32, 0.9)',
-        border: '1px solid rgba(0, 242, 254, 0.25)',
-        boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.8), 0 0 30px rgba(0, 242, 254, 0.15)',
-        padding: '32px',
-        position: 'relative',
-      }}>
-        <button
-          onClick={() => dispatch(closeAuthModal())}
-          className="btn-ghost"
-          style={{
-            position: 'absolute',
-            top: '20px',
-            right: '20px',
-            padding: '6px',
-            borderRadius: '50%',
-          }}
-        >
-          <X size={18} />
-        </button>
-
-        <div style={{ textAlign: 'center', marginBottom: '24px' }}>
-          <div style={{
-            width: '48px',
-            height: '48px',
-            borderRadius: '16px',
-            background: 'linear-gradient(135deg, rgba(0, 242, 254, 0.2), rgba(168, 85, 247, 0.2))',
-            border: '1px solid rgba(0, 242, 254, 0.4)',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            marginBottom: '12px',
-          }}>
-            <Sparkles size={24} color="#00f2fe" />
+    <Dialog
+      open={isAuthModalOpen}
+      onOpenChange={(open) => {
+        if (!open) dispatch(closeAuthModal());
+      }}
+    >
+      <DialogContent
+        variant="responsive-sheet"
+        closeLabel="Close authentication dialog"
+        className="max-md:h-[100dvh] max-md:max-h-[100dvh] max-md:rounded-none max-md:border-0 overscroll-contain"
+      >
+        <div className="flex items-center gap-2.5 pr-8">
+          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-accent">
+            <KnowraMark size={18} />
+          </span>
+          <div>
+            <DialogTitle className="font-display text-lg font-bold text-fg">
+              {authModalTab === 'login' ? 'Sign in to workspace' : 'Create isolated workspace'}
+            </DialogTitle>
+            <DialogDescription className="text-xs text-fg-muted">
+              {authModalTab === 'login'
+                ? 'Authenticate inside your organization tenant boundary.'
+                : 'Provision a new tenant with role-based document access control.'}
+            </DialogDescription>
           </div>
-          <h2 style={{ fontSize: '1.4rem', color: '#fff', marginBottom: '4px' }}>
-            {authModalTab === 'login' ? 'Enterprise Authentication' : 'Register Organization'}
-          </h2>
-          <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-            {authModalTab === 'login'
-              ? 'Connect securely to your multi-tenant intelligence vault'
-              : 'Create an isolated workspace with custom roles and ACL boundaries'}
-          </p>
         </div>
 
-        <div style={{
-          display: 'flex',
-          background: 'rgba(255, 255, 255, 0.04)',
-          borderRadius: 'var(--radius-pill)',
-          padding: '4px',
-          marginBottom: '20px',
-        }}>
-          <button
-            onClick={() => { dispatch(setAuthModalTab('login')); setErrorMessage(null); }}
-            style={{
-              flex: 1,
-              padding: '8px',
-              borderRadius: 'var(--radius-pill)',
-              border: 'none',
-              cursor: 'pointer',
-              fontSize: '0.85rem',
-              fontWeight: 600,
-              background: authModalTab === 'login' ? 'rgba(0, 242, 254, 0.15)' : 'transparent',
-              color: authModalTab === 'login' ? '#00f2fe' : 'var(--text-secondary)',
-              transition: 'all var(--transition-fast)',
-            }}
-          >
-            Sign In
-          </button>
-          <button
-            onClick={() => { dispatch(setAuthModalTab('register')); setErrorMessage(null); }}
-            style={{
-              flex: 1,
-              padding: '8px',
-              borderRadius: 'var(--radius-pill)',
-              border: 'none',
-              cursor: 'pointer',
-              fontSize: '0.85rem',
-              fontWeight: 600,
-              background: authModalTab === 'register' ? 'rgba(168, 85, 247, 0.2)' : 'transparent',
-              color: authModalTab === 'register' ? '#c084fc' : 'var(--text-secondary)',
-              transition: 'all var(--transition-fast)',
-            }}
-          >
-            New Tenant
-          </button>
-        </div>
+        <Tabs
+          value={authModalTab}
+          onValueChange={(val) => {
+            dispatch(setAuthModalTab(val as 'login' | 'register'));
+            setErrorMessage(null);
+            setFieldErrors({});
+          }}
+          className="mt-5"
+        >
+          <TabsList className="grid w-full grid-cols-2">
+            <TabsTrigger value="login">Sign in</TabsTrigger>
+            <TabsTrigger value="register">Create workspace</TabsTrigger>
+          </TabsList>
+        </Tabs>
 
         {errorMessage && (
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            background: 'rgba(244, 63, 94, 0.1)',
-            border: '1px solid rgba(244, 63, 94, 0.3)',
-            borderRadius: 'var(--radius-md)',
-            padding: '10px 14px',
-            fontSize: '0.82rem',
-            color: '#fb7185',
-            marginBottom: '16px',
-          }}>
-            <AlertCircle size={16} />
+          <div
+            role="alert"
+            aria-live="polite"
+            className="mt-4 flex items-start gap-2 rounded-md border border-blocked/35 bg-blocked-bg px-3 py-2.5 text-xs text-blocked"
+          >
+            <BlockedIcon size={16} strokeWidth={ICON_STROKE} className="mt-0.5 shrink-0" aria-hidden="true" />
             <span>{errorMessage}</span>
           </div>
         )}
 
         {successMessage && (
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            background: 'rgba(16, 185, 129, 0.1)',
-            border: '1px solid rgba(16, 185, 129, 0.3)',
-            borderRadius: 'var(--radius-md)',
-            padding: '10px 14px',
-            fontSize: '0.82rem',
-            color: '#34d399',
-            marginBottom: '16px',
-          }}>
-            <CheckCircle2 size={16} />
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-4 flex items-center gap-2 rounded-md border border-grounded/35 bg-grounded-bg px-3 py-2.5 text-xs text-grounded"
+          >
+            <GroundedIcon size={16} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />
             <span>{successMessage}</span>
           </div>
         )}
 
-        <form onSubmit={authModalTab === 'login' ? handleLogin : handleRegister} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        <form
+          onSubmit={authModalTab === 'login' ? handleLogin : handleRegister}
+          noValidate
+          className="mt-4 space-y-3.5"
+        >
           {authModalTab === 'register' && (
             <div>
-              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                ORGANIZATION NAME
+              <label htmlFor={`${formId}-org`} className="mb-1.5 block text-xs font-medium text-fg-muted">
+                Organization name
               </label>
-              <div style={{ position: 'relative' }}>
-                <Building2 size={16} color="var(--text-tertiary)" style={{ position: 'absolute', left: '14px', top: '14px' }} />
-                <input
-                  type="text"
-                  required
-                  placeholder="Acme Aerospace Technologies"
-                  value={orgName}
-                  onChange={(e) => setOrgName(e.target.value)}
-                  className="glass-input"
-                  style={{ width: '100%', paddingLeft: '40px' }}
-                />
-              </div>
-            </div>
-          )}
-
-          <div>
-            <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
-              TENANT SLUG (ISOLATION ID)
-            </label>
-            <div style={{ position: 'relative' }}>
-              <Building2 size={16} color="var(--text-tertiary)" style={{ position: 'absolute', left: '14px', top: '14px' }} />
               <input
+                id={`${formId}-org`}
+                name="organization"
                 type="text"
+                autoComplete="organization"
                 required
-                placeholder="acme-corp"
-                value={slug}
+                placeholder="Acme Systems…"
+                value={orgName}
                 onChange={(e) => {
-                  setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''));
-                  dispatch(setTenantSlug(e.target.value));
+                  setOrgName(e.target.value);
+                  setFieldErrors((prev) => ({ ...prev, orgName: '' }));
                 }}
-                className="glass-input font-mono"
-                style={{ width: '100%', paddingLeft: '40px' }}
+                aria-invalid={Boolean(fieldErrors.orgName)}
+                className={inputBaseClass}
               />
-            </div>
-          </div>
-
-          {authModalTab === 'register' && (
-            <div>
-              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                ADMIN FULL NAME
-              </label>
-              <div style={{ position: 'relative' }}>
-                <User size={16} color="var(--text-tertiary)" style={{ position: 'absolute', left: '14px', top: '14px' }} />
-                <input
-                  type="text"
-                  required
-                  placeholder="Elena Rostova"
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  className="glass-input"
-                  style={{ width: '100%', paddingLeft: '40px' }}
-                />
-              </div>
+              {fieldErrors.orgName && (
+                <p className="mt-1 text-xs text-blocked">{fieldErrors.orgName}</p>
+              )}
             </div>
           )}
 
           <div>
-            <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
-              USER EMAIL
+            <label htmlFor={`${formId}-slug`} className="mb-1.5 block text-xs font-medium text-fg-muted">
+              Tenant slug
             </label>
-            <div style={{ position: 'relative' }}>
-              <Mail size={16} color="var(--text-tertiary)" style={{ position: 'absolute', left: '14px', top: '14px' }} />
+            <input
+              id={`${formId}-slug`}
+              name="tenantSlug"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              required
+              placeholder="enterprise-corp…"
+              value={slug}
+              onChange={(e) => {
+                const cleaned = e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '');
+                setSlug(cleaned);
+                dispatch(setTenantSlug(cleaned));
+                setFieldErrors((prev) => ({ ...prev, slug: '' }));
+              }}
+              aria-invalid={Boolean(fieldErrors.slug)}
+              className={`${inputBaseClass} font-mono`}
+            />
+            {fieldErrors.slug && (
+              <p className="mt-1 text-xs text-blocked">{fieldErrors.slug}</p>
+            )}
+          </div>
+
+          {authModalTab === 'register' && (
+            <div>
+              <label htmlFor={`${formId}-name`} className="mb-1.5 block text-xs font-medium text-fg-muted">
+                Admin full name
+              </label>
               <input
-                type="email"
+                id={`${formId}-name`}
+                name="fullName"
+                type="text"
+                autoComplete="name"
                 required
-                placeholder="user@enterprise.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="glass-input"
-                style={{ width: '100%', paddingLeft: '40px' }}
+                placeholder="Elena Rostova…"
+                value={fullName}
+                onChange={(e) => {
+                  setFullName(e.target.value);
+                  setFieldErrors((prev) => ({ ...prev, fullName: '' }));
+                }}
+                aria-invalid={Boolean(fieldErrors.fullName)}
+                className={inputBaseClass}
               />
+              {fieldErrors.fullName && (
+                <p className="mt-1 text-xs text-blocked">{fieldErrors.fullName}</p>
+              )}
             </div>
+          )}
+
+          <div>
+            <label htmlFor={`${formId}-email`} className="mb-1.5 block text-xs font-medium text-fg-muted">
+              Work email
+            </label>
+            <input
+              id={`${formId}-email`}
+              name="email"
+              type="email"
+              inputMode="email"
+              autoComplete="email"
+              spellCheck={false}
+              required
+              placeholder="name@company.com…"
+              value={email}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                setFieldErrors((prev) => ({ ...prev, email: '' }));
+              }}
+              aria-invalid={Boolean(fieldErrors.email)}
+              className={inputBaseClass}
+            />
+            {fieldErrors.email && (
+              <p className="mt-1 text-xs text-blocked">{fieldErrors.email}</p>
+            )}
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '6px' }}>
-              PASSWORD
+            <label htmlFor={`${formId}-password`} className="mb-1.5 block text-xs font-medium text-fg-muted">
+              Password
             </label>
-            <div style={{ position: 'relative' }}>
-              <Lock size={16} color="var(--text-tertiary)" style={{ position: 'absolute', left: '14px', top: '14px' }} />
+            <div className="relative">
               <input
-                type="password"
+                id={`${formId}-password`}
+                name="password"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete={authModalTab === 'login' ? 'current-password' : 'new-password'}
                 required
-                placeholder="••••••••••••"
+                placeholder="At least 6 characters…"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="glass-input"
-                style={{ width: '100%', paddingLeft: '40px' }}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  setFieldErrors((prev) => ({ ...prev, password: '' }));
+                }}
+                aria-invalid={Boolean(fieldErrors.password)}
+                className={`${inputBaseClass} pr-11`}
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-10 w-10 md:h-8 md:w-8 items-center justify-center rounded text-fg-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-accent cursor-pointer"
+              >
+                {showPassword ? (
+                  <PasswordHideIcon size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                ) : (
+                  <PasswordShowIcon size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                )}
+              </button>
             </div>
+            {fieldErrors.password && (
+              <p className="mt-1 text-xs text-blocked">{fieldErrors.password}</p>
+            )}
           </div>
 
-          <button
+          <Button
             type="submit"
-            disabled={isLoading}
-            className="btn-primary"
-            style={{ width: '100%', padding: '12px', marginTop: '8px' }}
+            variant="primary"
+            size="lg"
+            loading={isLoading}
+            className="mt-2 w-full"
           >
-            {isLoading ? (
-              <span>Authenticating...</span>
-            ) : authModalTab === 'login' ? (
-              <span>Connect to Intelligence Vault</span>
-            ) : (
-              <span>Deploy Organization Workspace</span>
-            )}
-          </button>
+            {isLoading
+              ? authModalTab === 'login'
+                ? 'Signing in…'
+                : 'Creating workspace…'
+              : authModalTab === 'login'
+                ? 'Sign in'
+                : 'Create workspace'}
+          </Button>
         </form>
 
         {authModalTab === 'login' && (
-          <div style={{ marginTop: '24px', paddingTop: '16px', borderTop: '1px solid var(--border-subtle)' }}>
-            <div style={{ fontSize: '0.74rem', color: 'var(--text-tertiary)', marginBottom: '8px', textAlign: 'center' }}>
-              QUICK RBAC EVALUATION PRESETS (1-CLICK FILL):
-            </div>
-            <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
-              <button
-                type="button"
-                onClick={() => applyPreset('admin')}
-                className="btn-ghost"
-                style={{ fontSize: '0.75rem', padding: '4px 10px' }}
-              >
-                SuperAdmin
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPreset('engineer')}
-                className="btn-ghost"
-                style={{ fontSize: '0.75rem', padding: '4px 10px' }}
-              >
+          <div className="mt-5 border-t border-border pt-4">
+            <p className="mb-2 text-xs text-fg-subtle">
+              Quick role evaluation fill (demo tenant <span className="font-mono text-fg-muted">enterprise-corp</span>)
+            </p>
+            <div className="grid grid-cols-3 gap-2">
+              <Button variant="secondary" size="sm" onClick={() => applyPreset('admin')}>
+                Admin
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => applyPreset('engineer')}>
                 Engineer
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPreset('hr')}
-                className="btn-ghost"
-                style={{ fontSize: '0.75rem', padding: '4px 10px' }}
-              >
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => applyPreset('hr')}>
                 HR Lead
-              </button>
+              </Button>
             </div>
           </div>
         )}
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 };

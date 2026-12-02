@@ -69,6 +69,31 @@ export interface ChatQueryResponse {
   latencies?: Record<string, number>;
 }
 
+// Shape of ingestion job step record
+export interface IngestionJobItem {
+  id: string;
+  documentId: string;
+  status: string;
+  progressPercent: number;
+  retryCount: number;
+  maxRetries: number;
+  errorMessage?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// Shape of document permission entry
+export interface DocumentPermissionItem {
+  id: string;
+  documentId: string;
+  roleId: string | null;
+  userId: string | null;
+  permissionLevel: string;
+  createdAt: string;
+  role?: { id: string; name: string } | null;
+  user?: { id: string; email: string; fullName?: string | null } | null;
+}
+
 // Shape of document entity
 export interface DocumentItem {
   id: string;
@@ -80,7 +105,16 @@ export interface DocumentItem {
   isPublicWithinTenant: boolean;
   status: 'PENDING' | 'QUEUED' | 'PROCESSING' | 'READY' | 'ERROR';
   createdAt: string;
+  updatedAt?: string;
   errorMessage?: string | null;
+  ingestionJobs?: IngestionJobItem[];
+  permissions?: DocumentPermissionItem[];
+}
+
+// Shape of single-document detail response
+export interface DocumentDetailsResponse {
+  document: DocumentItem;
+  permissions?: DocumentPermissionItem[];
 }
 
 // Shape of conversation entity
@@ -140,7 +174,7 @@ export const knowraApi = {
     return res.data.documents || [];
   },
 
-  getDocument: async (id: string) => {
+  getDocument: async (id: string): Promise<DocumentDetailsResponse> => {
     const res = await apiClient.get(`/documents/${id}`);
     return res.data;
   },

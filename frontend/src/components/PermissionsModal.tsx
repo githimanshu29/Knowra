@@ -1,85 +1,114 @@
-// React hooks and Lucide icons
-import React, { useEffect, useState } from 'react';
-import {
-  AlertCircle,
-  CheckCircle2,
-  Globe,
-  Lock,
-  Shield,
-  Trash2,
-  UserPlus,
-  X,
-} from 'lucide-react';
-// Redux typed hooks and slice actions
+// Document-level RBAC permission management dialog
+import React, { useEffect, useId, useState } from 'react';
+import { knowraApi, type DocumentPermissionItem } from '../services/api.js';
 import { useAppDispatch, useAppSelector } from '../store/index.js';
 import { closePermissionsModal } from '../store/slices/uiSlice.js';
-// API service client
-import { knowraApi } from '../services/api.js';
+import { Badge } from './ui/Badge.js';
+import { Button } from './ui/Button.js';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from './ui/Dialog.js';
+import { Skeleton } from './ui/Skeleton.js';
+import { Switch } from './ui/Switch.js';
+import {
+  BlockedIcon,
+  DeleteIcon,
+  GroundedIcon,
+  ICON_STROKE,
+  PermissionsIcon,
+} from './ui/icons.js';
 
-// Document permission entry shape
-interface PermissionEntry {
-  id: string;
-  documentId: string;
-  roleId: string | null;
-  userId: string | null;
-  permissionLevel: string;
-  createdAt: string;
-}
-
-// Access control and permission management modal for document ACL boundaries
-// returns: React.JSX.Element | null
+// Manages tenant-wide access visibility and user/role permission grants for a document
+// returns: React.JSX.Element
 export const PermissionsModal: React.FC = () => {
   const dispatch = useAppDispatch();
-  const { isPermissionsModalOpen, permissionDocId, permissionDocTitle } = useAppSelector((state) => state.ui);
+  const { isPermissionsModalOpen, permissionDocId, permissionDocTitle } = useAppSelector(
+    (state) => state.ui
+  );
 
+  const formId = useId();
   const [isPublic, setIsPublic] = useState(false);
-  const [permissionsList, setPermissionsList] = useState<PermissionEntry[]>([]);
+  const [permissionsList, setPermissionsList] = useState<DocumentPermissionItem[]>([]);
   const [roleIdInput, setRoleIdInput] = useState('');
   const [userIdInput, setUserIdInput] = useState('');
   const [permissionLevel, setPermissionLevel] = useState<'read' | 'write' | 'admin'>('read');
   const [isLoading, setIsLoading] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
+    null
+  );
 
-  // Loads document detail and permissions list when modal opens
-  useEffect(() => {
-    if (isPermissionsModalOpen && permissionDocId) {
-      setIsLoading(true);
-      knowraApi.getDocument(permissionDocId)
-        .then((data) => {
-          setIsPublic(Boolean(data.document?.isPublicWithinTenant));
-          setPermissionsList(data.permissions || []);
-        })
-        .catch((err) => {
-          console.error('Failed to load document details:', err);
-        })
-        .finally(() => setIsLoading(false));
-    }
-  }, [isPermissionsModalOpen, permissionDocId]);
-
-  if (!isPermissionsModalOpen || !permissionDocId) return null;
-
-  // Toggles document-level public status within the tenant
-  const handleTogglePublic = async () => {
-    const nextPublic = !isPublic;
+  const refreshDetails = async (docId: string) => {
     setIsLoading(true);
-    setFeedback(null);
     try {
-      await knowraApi.updateAccessLevel(permissionDocId, nextPublic);
-      setIsPublic(nextPublic);
-      setFeedback({ type: 'success', message: `Document visibility updated to ${nextPublic ? 'Public in Tenant' : 'Restricted RBAC'}` });
-    } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
-      setFeedback({ type: 'error', message: msg || 'Failed to update visibility level' });
+      const data = await knowraApi.getDocument(docId);
+      setIsPublic(Boolean(data.document?.isPublicWithinTenant));
+      setPermissionsList(data.document?.permissions || data.permissions || []);
+    } catch (err) {
+      console.error('Failed to load document permissions:', err);
+      setFeedback({ type: 'error', message: 'Failed to load document access policy.' });
     } finally {
       setIsLoading(false);
     }
   };
 
-  // Grants permission to a role or user
+  useEffect(() => {
+    if (!isPermissionsModalOpen || !permissionDocId) return;
+    let cancelled = false;
+    knowraApi
+      .getDocument(permissionDocId)
+      .then((data) => {
+        if (cancelled) return;
+        setFeedback(null);
+        setIsPublic(Boolean(data.document?.isPublicWithinTenant));
+        setPermissionsList(data.document?.permissions || data.permissions || []);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error('Failed to load document permissions:', err);
+        setFeedback({ type: 'error', message: 'Failed to load document access policy.' });
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isPermissionsModalOpen, permissionDocId]);
+
+  const handleTogglePublic = async (checked: boolean) => {
+    if (!permissionDocId) return;
+    setIsLoading(true);
+    setFeedback(null);
+    try {
+      await knowraApi.updateAccessLevel(permissionDocId, checked);
+      setIsPublic(checked);
+      setFeedback({
+        type: 'success',
+        message: checked
+          ? 'Visibility updated to all members of this tenant.'
+          : 'Visibility restricted to owners and explicit grants.',
+      });
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string; message?: string } } })?.response
+        ?.data;
+      setFeedback({
+        type: 'error',
+        message: msg?.message || msg?.error || 'Could not update visibility level.',
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const handleAddPermission = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!permissionDocId) return;
+
     if (!roleIdInput.trim() && !userIdInput.trim()) {
-      setFeedback({ type: 'error', message: 'Please specify either a Role ID or a User ID' });
+      setFeedback({ type: 'error', message: 'Provide either a Role UUID or a User UUID.' });
       return;
     }
 
@@ -92,248 +121,252 @@ export const PermissionsModal: React.FC = () => {
         userIdInput.trim() || undefined,
         permissionLevel
       );
-      setFeedback({ type: 'success', message: 'Permission grant registered successfully' });
       setRoleIdInput('');
       setUserIdInput('');
-
-      // Refresh permissions list
-      const updated = await knowraApi.getDocument(permissionDocId);
-      setPermissionsList(updated.permissions || []);
+      setFeedback({ type: 'success', message: 'Permission grant added.' });
+      await refreshDetails(permissionDocId);
     } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
-      setFeedback({ type: 'error', message: msg || 'Permission grant failed. Verify UUID belongs to tenant.' });
+      const msg = (err as { response?: { data?: { error?: string; message?: string } } })?.response
+        ?.data;
+      setFeedback({
+        type: 'error',
+        message:
+          msg?.message ||
+          msg?.error ||
+          'Permission grant failed. Verify UUID belongs to this tenant.',
+      });
     } finally {
       setIsLoading(false);
     }
   };
 
-  // Revokes a permission entry
   const handleDeletePermission = async (permId: string) => {
+    if (!permissionDocId) return;
     setIsLoading(true);
     setFeedback(null);
     try {
       await knowraApi.deletePermission(permissionDocId, permId);
-      setPermissionsList(permissionsList.filter((p) => p.id !== permId));
-      setFeedback({ type: 'success', message: 'Permission revoked' });
+      setPermissionsList((prev) => prev.filter((p) => p.id !== permId));
+      setFeedback({ type: 'success', message: 'Permission grant revoked.' });
     } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
-      setFeedback({ type: 'error', message: msg || 'Failed to revoke permission' });
+      const msg = (err as { response?: { data?: { error?: string; message?: string } } })?.response
+        ?.data;
+      setFeedback({
+        type: 'error',
+        message: msg?.message || msg?.error || 'Failed to revoke permission.',
+      });
     } finally {
       setIsLoading(false);
     }
   };
 
-  return (
-    <div style={{
-      position: 'fixed',
-      inset: 0,
-      zIndex: 100,
-      background: 'rgba(4, 7, 14, 0.75)',
-      backdropFilter: 'blur(16px)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      padding: '20px',
-    }}>
-      <div className="glass-panel" style={{
-        width: '100%',
-        maxWidth: '560px',
-        background: 'rgba(12, 18, 32, 0.92)',
-        border: '1px solid rgba(168, 85, 247, 0.3)',
-        boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.8), 0 0 30px rgba(168, 85, 247, 0.15)',
-        padding: '30px',
-        position: 'relative',
-        maxHeight: '90vh',
-        overflowY: 'auto',
-      }}>
-        {/* Close Button */}
-        <button
-          onClick={() => dispatch(closePermissionsModal())}
-          className="btn-ghost"
-          style={{ position: 'absolute', top: '20px', right: '20px', padding: '6px', borderRadius: '50%' }}
-        >
-          <X size={18} />
-        </button>
+  const inputClass =
+    'w-full min-h-[44px] md:min-h-[36px] rounded-md border border-border bg-surface-sunken px-3 py-1.5 text-base md:text-xs font-mono text-fg placeholder:text-fg-subtle focus-visible:outline-2 focus-visible:outline-accent';
 
-        {/* Modal Header */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
-          <div style={{
-            width: '42px',
-            height: '42px',
-            borderRadius: '12px',
-            background: 'rgba(168, 85, 247, 0.15)',
-            border: '1px solid rgba(168, 85, 247, 0.35)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}>
-            <Shield size={22} color="#c084fc" />
-          </div>
-          <div>
-            <h3 style={{ fontSize: '1.2rem', color: '#fff', fontWeight: 700 }}>
-              Access Control & RBAC Boundaries
-            </h3>
-            <p style={{ fontSize: '0.8rem', color: 'var(--text-tertiary)' }}>
-              {permissionDocTitle || 'Document Permission Management'}
-            </p>
+  return (
+    <Dialog
+      open={isPermissionsModalOpen && Boolean(permissionDocId)}
+      onOpenChange={(open) => {
+        if (!open) dispatch(closePermissionsModal());
+      }}
+    >
+      <DialogContent
+        variant="responsive-sheet"
+        closeLabel="Close permissions dialog"
+        className="md:max-w-[580px] overscroll-contain"
+      >
+        <div className="flex items-start gap-3 pr-8">
+          <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-accent">
+            <PermissionsIcon size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <DialogTitle className="font-display text-lg font-bold text-fg">
+              Document access control
+            </DialogTitle>
+            <DialogDescription className="mt-0.5 truncate text-xs text-fg-muted">
+              {permissionDocTitle || 'Manage tenant visibility and explicit RBAC grants'}
+            </DialogDescription>
           </div>
         </div>
 
-        {/* Feedback Alert */}
         {feedback && (
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            padding: '10px 14px',
-            borderRadius: 'var(--radius-md)',
-            fontSize: '0.82rem',
-            marginBottom: '18px',
-            background: feedback.type === 'success' ? 'rgba(16, 185, 129, 0.1)' : 'rgba(244, 63, 94, 0.1)',
-            border: feedback.type === 'success' ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(244, 63, 94, 0.3)',
-            color: feedback.type === 'success' ? '#34d399' : '#fb7185',
-          }}>
-            {feedback.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+          <div
+            role={feedback.type === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
+            className={[
+              'mt-4 flex items-center gap-2 rounded-md border px-3 py-2 text-xs',
+              feedback.type === 'success'
+                ? 'border-grounded/35 bg-grounded-bg text-grounded'
+                : 'border-blocked/35 bg-blocked-bg text-blocked',
+            ].join(' ')}
+          >
+            {feedback.type === 'success' ? (
+              <GroundedIcon size={15} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />
+            ) : (
+              <BlockedIcon size={15} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />
+            )}
             <span>{feedback.message}</span>
           </div>
         )}
 
-        {/* 1. Tenant Publicity Toggle */}
-        <div className="glass-panel" style={{ padding: '16px', background: 'rgba(255, 255, 255, 0.02)', marginBottom: '20px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              {isPublic ? <Globe size={18} color="#00f2fe" /> : <Lock size={18} color="#f59e0b" />}
-              <div>
-                <div style={{ fontSize: '0.88rem', fontWeight: 600, color: '#f8fafc' }}>
-                  {isPublic ? 'Public within Tenant' : 'Restricted (Role-Based Access Only)'}
-                </div>
-                <div style={{ fontSize: '0.74rem', color: 'var(--text-tertiary)' }}>
-                  {isPublic
-                    ? 'All authenticated users in this tenant can retrieve chunks from this document.'
-                    : 'Only explicit document owners and granted role IDs can retrieve chunks.'}
-                </div>
-              </div>
-            </div>
-
-            <button
-              onClick={handleTogglePublic}
-              disabled={isLoading}
-              className={isPublic ? 'btn-primary' : 'btn-ghost'}
-              style={{ fontSize: '0.78rem', padding: '6px 14px' }}
-            >
-              {isPublic ? 'Make Restricted' : 'Make Public'}
-            </button>
+        {/* Tenant-wide visibility toggle */}
+        <div className="mt-4 flex items-center justify-between gap-4 rounded-lg border border-border bg-surface-sunken p-3.5">
+          <div className="min-w-0">
+            <label htmlFor={`${formId}-public-switch`} className="block text-sm font-semibold text-fg cursor-pointer">
+              Public within tenant
+            </label>
+            <p className="text-xs text-fg-muted">
+              {isPublic
+                ? 'Every authenticated user in this tenant can retrieve this document.'
+                : 'Restricted to document owner and explicit role/user grants below.'}
+            </p>
           </div>
+          <Switch
+            id={`${formId}-public-switch`}
+            checked={isPublic}
+            disabled={isLoading}
+            onCheckedChange={handleTogglePublic}
+          />
         </div>
 
-        {/* 2. Grant New Permission Form */}
-        <form onSubmit={handleAddPermission} style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '24px' }}>
-          <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-secondary)', letterSpacing: '0.04em' }}>
-            GRANT ROLE OR USER PERMISSION
-          </div>
+        {/* Grant new permission */}
+        <form onSubmit={handleAddPermission} className="mt-5 space-y-3 border-t border-border pt-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-subtle">
+            Grant role or user permission
+          </h3>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+          <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <label style={{ display: 'block', fontSize: '0.74rem', color: 'var(--text-tertiary)', marginBottom: '4px' }}>
-                ROLE UUID
+              <label htmlFor={`${formId}-role`} className="mb-1 block text-xs font-medium text-fg-muted">
+                Role UUID
               </label>
               <input
+                id={`${formId}-role`}
+                name="roleId"
                 type="text"
-                placeholder="Role UUID (e.g. 11111111-...)"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="11111111-…"
                 value={roleIdInput}
                 onChange={(e) => setRoleIdInput(e.target.value)}
-                className="glass-input font-mono"
-                style={{ width: '100%', fontSize: '0.8rem', padding: '10px 12px' }}
+                className={inputClass}
               />
             </div>
 
             <div>
-              <label style={{ display: 'block', fontSize: '0.74rem', color: 'var(--text-tertiary)', marginBottom: '4px' }}>
-                OR USER UUID
+              <label htmlFor={`${formId}-user`} className="mb-1 block text-xs font-medium text-fg-muted">
+                Or user UUID
               </label>
               <input
+                id={`${formId}-user`}
+                name="userId"
                 type="text"
-                placeholder="User UUID"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="User UUID…"
                 value={userIdInput}
                 onChange={(e) => setUserIdInput(e.target.value)}
-                className="glass-input font-mono"
-                style={{ width: '100%', fontSize: '0.8rem', padding: '10px 12px' }}
+                className={inputClass}
               />
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <select
-              value={permissionLevel}
-              onChange={(e) => setPermissionLevel(e.target.value as 'read' | 'write' | 'admin')}
-              className="glass-input"
-              style={{ flex: 1, padding: '10px 12px', fontSize: '0.84rem' }}
-            >
-              <option value="read" style={{ background: '#0a0f1a' }}>Read Access (RAG Retrieval)</option>
-              <option value="write" style={{ background: '#0a0f1a' }}>Write Access (Re-upload)</option>
-              <option value="admin" style={{ background: '#0a0f1a' }}>Admin Access (Delete & Share)</option>
-            </select>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5">
+            <div className="flex-1">
+              <label htmlFor={`${formId}-level`} className="mb-1 block text-xs font-medium text-fg-muted">
+                Access level
+              </label>
+              <select
+                id={`${formId}-level`}
+                value={permissionLevel}
+                onChange={(e) => setPermissionLevel(e.target.value as 'read' | 'write' | 'admin')}
+                className="w-full min-h-[44px] md:min-h-[36px] rounded-md border border-border bg-surface-sunken px-3 py-1.5 text-base md:text-sm text-fg focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <option value="read" className="bg-surface text-fg">
+                  Read (RAG retrieval)
+                </option>
+                <option value="write" className="bg-surface text-fg">
+                  Write (Re-upload version)
+                </option>
+                <option value="admin" className="bg-surface text-fg">
+                  Admin (Delete and share)
+                </option>
+              </select>
+            </div>
 
-            <button
-              type="submit"
-              disabled={isLoading}
-              className="btn-primary"
-              style={{ padding: '10px 16px', fontSize: '0.84rem' }}
-            >
-              <UserPlus size={15} />
-              <span>Grant</span>
-            </button>
+            <Button type="submit" variant="primary" size="md" loading={isLoading}>
+              Grant access
+            </Button>
           </div>
         </form>
 
-        {/* 3. Existing Permissions List */}
-        <div>
-          <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-secondary)', letterSpacing: '0.04em', marginBottom: '8px' }}>
-            ACTIVE PERMISSION GRANTS ({permissionsList.length})
+        {/* Active grants table */}
+        <div className="mt-5 border-t border-border pt-4">
+          <div className="mb-2 flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-subtle">
+              Active permission grants
+            </h3>
+            <span className="font-mono text-xs text-fg-muted tabular-nums">
+              {permissionsList.length}
+            </span>
           </div>
 
-          {permissionsList.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '20px', color: 'var(--text-tertiary)', fontSize: '0.8rem' }}>
-              No custom role or user permissions granted yet.
+          {isLoading && permissionsList.length === 0 ? (
+            <div className="space-y-2">
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+            </div>
+          ) : permissionsList.length === 0 ? (
+            <div className="rounded-md border border-border bg-surface-sunken px-4 py-6 text-center text-xs text-fg-muted">
+              No explicit role or user grants configured yet.
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {permissionsList.map((perm) => (
-                <div
-                  key={perm.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '10px 14px',
-                    borderRadius: 'var(--radius-md)',
-                    background: 'rgba(255, 255, 255, 0.02)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <div>
-                    <div style={{ fontSize: '0.8rem', fontWeight: 600, color: '#f8fafc', fontFamily: 'monospace' }}>
-                      {perm.roleId ? `ROLE: ${perm.roleId}` : `USER: ${perm.userId}`}
-                    </div>
-                    <span className="badge badge-grounded" style={{ fontSize: '0.68rem', marginTop: '2px' }}>
-                      {perm.permissionLevel}
-                    </span>
-                  </div>
-
-                  <button
-                    onClick={() => handleDeletePermission(perm.id)}
-                    className="btn-ghost"
-                    style={{ padding: '6px', borderRadius: '50%', color: '#fb7185' }}
-                    title="Revoke Permission"
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              ))}
+            <div className="overflow-x-auto rounded-md border border-border">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead className="bg-surface-sunken text-fg-subtle border-b border-border">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Principal</th>
+                    <th className="px-3 py-2 font-medium">Level</th>
+                    <th className="px-3 py-2 text-right font-medium">Revoke</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border bg-surface">
+                  {permissionsList.map((perm) => (
+                    <tr key={perm.id}>
+                      <td className="px-3 py-2 font-mono text-fg">
+                        {perm.role?.name
+                          ? `role:${perm.role.name}`
+                          : perm.roleId
+                            ? `role:${perm.roleId.slice(0, 8)}…`
+                            : perm.user?.email
+                              ? perm.user.email
+                              : `user:${(perm.userId || '').slice(0, 8)}…`}
+                      </td>
+                      <td className="px-3 py-2">
+                        <Badge variant={perm.permissionLevel === 'admin' ? 'accent' : 'grounded'}>
+                          {perm.permissionLevel}
+                        </Badge>
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          disabled={isLoading}
+                          onClick={() => handleDeletePermission(perm.id)}
+                          aria-label="Revoke permission"
+                          className="text-blocked hover:bg-blocked-bg hover:text-blocked"
+                        >
+                          <DeleteIcon size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 };

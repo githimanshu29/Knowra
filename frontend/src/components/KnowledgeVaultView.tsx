@@ -1,22 +1,6 @@
-// React hooks and Lucide icons
-import React, { useEffect, useState } from 'react';
-import {
-  AlertCircle,
-  CheckCircle2,
-  Clock,
-  Database,
-  FileSpreadsheet,
-  FileText,
-  Globe,
-  Lock,
-  RefreshCw,
-  Search,
-  Shield,
-  Trash2,
-  UploadCloud,
-  X,
-} from 'lucide-react';
-// Redux typed hooks and slice actions
+// Documents workspace with responsive table/rows, RBAC access controls, and 4-step ingestion progress
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { knowraApi, type DocumentItem, type IngestionJobItem } from '../services/api.js';
 import { useAppDispatch, useAppSelector } from '../store/index.js';
 import {
   removeDocumentState,
@@ -27,10 +11,130 @@ import {
   setUploadProgress,
 } from '../store/slices/documentSlice.js';
 import { openAuthModal, openPermissionsModal } from '../store/slices/uiSlice.js';
-// API service client and types
-import { knowraApi, type DocumentItem } from '../services/api.js';
+import { Badge } from './ui/Badge.js';
+import { Button } from './ui/Button.js';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from './ui/Dialog.js';
+import { Progress } from './ui/Progress.js';
+import { Skeleton } from './ui/Skeleton.js';
+import {
+  BlockedIcon,
+  CautionIcon,
+  CheckIcon,
+  DeleteIcon,
+  DocumentsIcon,
+  FileSpreadsheetIcon,
+  FileTextIcon,
+  GroundedIcon,
+  ICON_STROKE,
+  PermissionsIcon,
+  RefreshIcon,
+  RetryIcon,
+  SearchIcon,
+  UploadIcon,
+} from './ui/icons.js';
 
-// Knowledge vault view featuring holographic drag-and-drop ingestion and RBAC controls
+const INGESTION_STEPS = [
+  { key: 'parse', label: 'Parse', doneAt: 30, activeFrom: 0 },
+  { key: 'chunk', label: 'Chunk', doneAt: 70, activeFrom: 30 },
+  { key: 'embed', label: 'Embed', doneAt: 85, activeFrom: 70 },
+  { key: 'index', label: 'Index', doneAt: 100, activeFrom: 85 },
+] as const;
+
+// Formats file size into crisp units
+// returns: string
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return '0 B';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
+}
+
+// Formats ISO timestamp using browser locale safely
+// returns: string
+function formatUpdatedDate(dateStr?: string): string {
+  if (!dateStr) return '—';
+  const date = new Date(dateStr);
+  if (Number.isNaN(date.getTime())) return '—';
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
+// Extracts concise uppercase extension tag from filename or MIME type
+// returns: string
+function getExtensionTag(filename = '', mimeType = ''): string {
+  const safeName = filename || '';
+  const safeMime = mimeType || '';
+  const parts = safeName.split('.');
+  if (parts.length > 1) {
+    return parts[parts.length - 1].toUpperCase().slice(0, 6);
+  }
+  if (safeMime.includes('pdf')) return 'PDF';
+  if (safeMime.includes('word')) return 'DOCX';
+  if (safeMime.includes('csv')) return 'CSV';
+  return 'TXT';
+}
+
+// Four-stage stepped ingestion tracker driven by backend worker progressPercent
+// returns: React.JSX.Element
+const IngestionStepper: React.FC<{ job?: IngestionJobItem | null; status: DocumentItem['status'] }> = ({
+  job,
+  status,
+}) => {
+  const pct = job?.progressPercent ?? (status === 'QUEUED' ? 5 : 15);
+
+  return (
+    <div className="mt-1.5 space-y-1.5" aria-label={`Ingestion progress ${pct}%`}>
+      <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted">
+        <span className="font-mono tabular-nums">{pct}%</span>
+        {job && job.retryCount > 0 && (
+          <span className="font-mono text-caution tabular-nums">
+            Retry {job.retryCount}/{job.maxRetries}
+          </span>
+        )}
+      </div>
+      <div className="grid grid-cols-4 gap-1">
+        {INGESTION_STEPS.map((step) => {
+          const isDone = pct >= step.doneAt;
+          const isActive = !isDone && pct >= step.activeFrom;
+          return (
+            <div key={step.key} className="space-y-1">
+              <div
+                className={[
+                  'h-1.5 rounded-full',
+                  isDone
+                    ? 'bg-grounded'
+                    : isActive
+                      ? 'bg-accent'
+                      : 'bg-surface-sunken border border-border',
+                ].join(' ')}
+              />
+              <div
+                className={[
+                  'text-[10px] font-medium truncate',
+                  isDone ? 'text-grounded' : isActive ? 'text-fg' : 'text-fg-subtle',
+                ].join(' ')}
+              >
+                {step.label}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+// Documents workbench listing tenant knowledge sources, pipeline steppers, and access controls
 // returns: React.JSX.Element
 export const KnowledgeVaultView: React.FC = () => {
   const dispatch = useAppDispatch();
@@ -39,39 +143,91 @@ export const KnowledgeVaultView: React.FC = () => {
     (state) => state.document
   );
 
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
-  const [uploadFeedback, setUploadFeedback] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [uploadFeedback, setUploadFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [selectedErrorDoc, setSelectedErrorDoc] = useState<DocumentItem | null>(null);
+  const [jobsByDocId, setJobsByDocId] = useState<Record<string, IngestionJobItem>>({});
 
-  // Loads documents from backend
-  const loadDocuments = () => {
+  const loadDocuments = useCallback(() => {
     if (!isAuthenticated) return;
+    setLoadError(null);
     dispatch(setDocumentLoading(true));
-    knowraApi.getDocuments()
+    knowraApi
+      .getDocuments()
       .then((docs) => dispatch(setDocuments(docs)))
-      .catch((err) => console.error('Failed to load documents:', err))
+      .catch((err) => {
+        console.error('Failed to load documents:', err);
+        setLoadError('Could not load documents from backend.');
+      })
       .finally(() => dispatch(setDocumentLoading(false)));
-  };
+  }, [isAuthenticated, dispatch]);
 
   useEffect(() => {
-    loadDocuments();
-  }, [isAuthenticated]);
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    knowraApi
+      .getDocuments()
+      .then((docs) => {
+        if (cancelled) return;
+        setLoadError(null);
+        dispatch(setDocuments(docs));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error('Failed to load documents:', err);
+        setLoadError('Could not load documents from backend.');
+      })
+      .finally(() => {
+        if (!cancelled) dispatch(setDocumentLoading(false));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, dispatch]);
 
-  // Auto-polls vault while any document is in PROCESSING or QUEUED state
+  // Polls both list and single-document ingestionJobs progressPercent while jobs are queued or running
   useEffect(() => {
-    const hasPending = documents.some((d) => d.status === 'PROCESSING' || d.status === 'QUEUED');
-    if (!hasPending || !isAuthenticated) return;
+    const activeDocs = documents.filter(
+      (d) => d.status === 'PROCESSING' || d.status === 'QUEUED'
+    );
+    if (activeDocs.length === 0 || !isAuthenticated) return;
 
+    const pollProgress = async () => {
+      try {
+        const [docs, ...details] = await Promise.all([
+          knowraApi.getDocuments(),
+          ...activeDocs.slice(0, 6).map((d) => knowraApi.getDocument(d.id).catch(() => null)),
+        ]);
+        dispatch(setDocuments(docs));
+
+        const nextJobs: Record<string, IngestionJobItem> = {};
+        for (const res of details) {
+          const jobs = res?.document?.ingestionJobs;
+          if (res?.document?.id && jobs && jobs.length > 0) {
+            const latest = [...jobs].sort(
+              (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+            )[0];
+            nextJobs[res.document.id] = latest;
+          }
+        }
+        if (Object.keys(nextJobs).length > 0) {
+          setJobsByDocId((prev) => ({ ...prev, ...nextJobs }));
+        }
+      } catch (err) {
+        console.error('Polling ingestion progress failed:', err);
+      }
+    };
+
+    void pollProgress();
     const intervalId = setInterval(() => {
-      knowraApi.getDocuments()
-        .then((docs) => dispatch(setDocuments(docs)))
-        .catch((err) => console.error('Auto-refresh vault failed:', err));
-    }, 2500);
+      void pollProgress();
+    }, 2000);
 
     return () => clearInterval(intervalId);
-  }, [documents, isAuthenticated]);
+  }, [documents, isAuthenticated, dispatch]);
 
-  // Handles file upload execution
   const handleUploadFile = async (file: File) => {
     if (!isAuthenticated) {
       dispatch(openAuthModal('login'));
@@ -86,474 +242,511 @@ export const KnowledgeVaultView: React.FC = () => {
       const res = await knowraApi.uploadDocument(file, (percent) => {
         dispatch(setUploadProgress(percent));
       });
-
-      setUploadFeedback(`Document "${file.name}" uploaded successfully (Status: ${res.status})`);
-      // Reload documents
+      setUploadFeedback({
+        type: 'success',
+        message: `Queued "${file.name}" (${res.status || 'QUEUED'}).`,
+      });
       loadDocuments();
     } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
-      setUploadFeedback(`Upload failed: ${msg || 'Error processing file'}`);
+      const msg = (err as { response?: { data?: { error?: string; message?: string } } })
+        ?.response?.data;
+      setUploadFeedback({
+        type: 'error',
+        message: msg?.message || msg?.error || 'Upload failed. Check file format and size.',
+      });
     } finally {
       dispatch(setUploading(false));
-      setTimeout(() => setUploadFeedback(null), 5000);
     }
   };
 
-  // Handles drag drop file event
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      handleUploadFile(e.dataTransfer.files[0]);
+      void handleUploadFile(e.dataTransfer.files[0]);
     }
   };
 
-  // Deletes document from backend
-  const handleDeleteDoc = async (id: string, title: string) => {
-    if (!window.confirm(`Delete document "${title}" and its vector index chunks?`)) return;
+  const handleDeleteDoc = async (doc: DocumentItem) => {
+    if (!window.confirm(`Delete "${doc.title}" and all indexed chunks?`)) return;
     try {
-      await knowraApi.deleteDocument(id);
-      dispatch(removeDocumentState(id));
+      await knowraApi.deleteDocument(doc.id);
+      dispatch(removeDocumentState(doc.id));
+      if (selectedErrorDoc?.id === doc.id) {
+        setSelectedErrorDoc(null);
+      }
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
-      alert(`Delete failed: ${msg || 'Unauthorized to delete document'}`);
+      setUploadFeedback({
+        type: 'error',
+        message: msg || 'Unauthorized to delete this document.',
+      });
     }
   };
 
-  // Filters documents by search query
-  const filteredDocuments = documents.filter((d) => {
+  const filteredDocuments = useMemo(() => {
     const q = filterQuery.toLowerCase();
-    return d.title.toLowerCase().includes(q) || d.filename.toLowerCase().includes(q);
-  });
+    return documents.filter(
+      (d) => (d.title || '').toLowerCase().includes(q) || (d.filename || '').toLowerCase().includes(q)
+    );
+  }, [documents, filterQuery]);
 
-  // Helper format file size
-  const formatBytes = (bytes: number): string => {
-    if (bytes === 0) return '0 B';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
+  const renderTypeIcon = (mime = '') => {
+    if ((mime || '').includes('csv')) {
+      return (
+        <FileSpreadsheetIcon
+          size={16}
+          strokeWidth={ICON_STROKE}
+          className="text-grounded shrink-0"
+          aria-hidden="true"
+        />
+      );
+    }
+    return (
+      <FileTextIcon
+        size={16}
+        strokeWidth={ICON_STROKE}
+        className="text-fg-muted shrink-0"
+        aria-hidden="true"
+      />
+    );
   };
 
-  // Returns icon for mime type
-  const getFormatIcon = (mime: string) => {
-    if (mime.includes('pdf')) return <FileText size={18} color="#ef4444" />;
-    if (mime.includes('word') || mime.includes('docx')) return <FileText size={18} color="#3b82f6" />;
-    if (mime.includes('csv')) return <FileSpreadsheet size={18} color="#10b981" />;
-    return <FileText size={18} color="#a855f7" />;
+  const renderStatusCell = (doc: DocumentItem) => {
+    if (doc.status === 'READY') {
+      return (
+        <Badge variant="grounded">
+          <GroundedIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <span>Ready</span>
+        </Badge>
+      );
+    }
+    if (doc.status === 'PROCESSING' || doc.status === 'QUEUED') {
+      return (
+        <div className="min-w-[160px]">
+          <Badge variant="caution">
+            <CautionIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <span>{doc.status === 'QUEUED' ? 'Queued' : 'Processing'}</span>
+          </Badge>
+          <IngestionStepper job={jobsByDocId[doc.id]} status={doc.status} />
+        </div>
+      );
+    }
+    if (doc.status === 'ERROR') {
+      return (
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant="blocked">
+              <BlockedIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              <span>Failed</span>
+            </Badge>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setSelectedErrorDoc(doc)}
+            >
+              Inspect error
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <RetryIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              <span>Re-upload</span>
+            </Button>
+          </div>
+          {doc.errorMessage && (
+            <p className="max-w-[260px] truncate text-xs text-blocked" title={doc.errorMessage}>
+              {doc.errorMessage}
+            </p>
+          )}
+        </div>
+      );
+    }
+    return <Badge variant="neutral">{doc.status}</Badge>;
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-fg">
+            Documents
+          </h1>
+          <p className="mt-1 text-sm text-fg-muted">
+            Upload files for parent-child chunking, SHA-256 deduplication, and RBAC permission control.
+          </p>
+        </div>
+
+        <Button
+          variant="secondary"
+          size="md"
+          onClick={loadDocuments}
+          disabled={isLoading}
+        >
+          <RefreshIcon size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <span>Refresh</span>
+        </Button>
+      </div>
+
+      {/* Compact Keyboard-Accessible Upload Dropzone */}
       <div
-        onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
         onDragLeave={() => setDragOver(false)}
         onDrop={handleDrop}
-        className="glass-panel"
-        style={{
-          padding: '36px 24px',
-          textAlign: 'center',
-          border: dragOver ? '2px dashed var(--accent-cyan)' : '2px dashed rgba(0, 242, 254, 0.25)',
-          background: dragOver ? 'rgba(0, 242, 254, 0.06)' : 'rgba(12, 18, 32, 0.7)',
-          transition: 'all var(--transition-fast)',
-          position: 'relative',
-        }}
+        className={[
+          'rounded-lg border border-dashed px-4 py-5 sm:px-6 transition-colors duration-150',
+          dragOver
+            ? 'border-accent bg-accent-subtle'
+            : 'border-border-strong bg-surface',
+        ].join(' ')}
       >
         <input
+          ref={fileInputRef}
           type="file"
           id="vault-file-upload"
           accept=".pdf,.docx,.csv,.txt,.md"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
-              handleUploadFile(e.target.files[0]);
+              void handleUploadFile(e.target.files[0]);
+              e.target.value = '';
             }
           }}
-          style={{ display: 'none' }}
+          className="sr-only"
         />
 
-        <div style={{
-          width: '56px',
-          height: '56px',
-          borderRadius: '16px',
-          background: 'rgba(0, 242, 254, 0.1)',
-          border: '1px solid rgba(0, 242, 254, 0.3)',
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          marginBottom: '14px',
-          boxShadow: '0 0 25px rgba(0, 242, 254, 0.2)',
-        }}>
-          <UploadCloud size={28} color="#00f2fe" />
-        </div>
-
-        <h3 style={{ fontSize: '1.25rem', color: '#fff', marginBottom: '6px' }}>
-          Drag & Drop Document to Ingest
-        </h3>
-        <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', maxWidth: '480px', margin: '0 auto 18px', lineHeight: 1.5 }}>
-          Knowra parses semantic headings, preserves tables, calculates SHA-256 deduplication hashes, and indexes dual-branch vector & tsvector candidates.
-        </p>
-
-        <label htmlFor="vault-file-upload" className="btn-primary" style={{ cursor: 'pointer' }}>
-          <span>Select Document from Disk</span>
-        </label>
-
-        <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '20px', flexWrap: 'wrap' }}>
-          {[
-            { label: 'PDF (Page-Aware)', color: '#ef4444' },
-            { label: 'DOCX (Heading Breadcrumbs)', color: '#3b82f6' },
-            { label: 'CSV (Table Row Preservation)', color: '#10b981' },
-            { label: 'Markdown & TXT', color: '#a855f7' },
-          ].map((fmt, idx) => (
-            <span
-              key={idx}
-              className="glass-pill"
-              style={{ padding: '4px 10px', fontSize: '0.72rem', color: 'var(--text-secondary)' }}
-            >
-              <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: fmt.color, display: 'inline-block', marginRight: '6px' }} />
-              {fmt.label}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-accent">
+              <UploadIcon size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
             </span>
-          ))}
+            <div>
+              <h2 className="text-sm font-semibold text-fg">
+                Drop a file here or upload from disk
+              </h2>
+              <p className="mt-0.5 text-xs text-fg-muted">
+                Supported formats: PDF, DOCX, CSV, Markdown, TXT. Files are scanned for magic bytes before indexing.
+              </p>
+            </div>
+          </div>
+
+          <Button
+            variant="primary"
+            size="md"
+            loading={isUploading}
+            onClick={() => fileInputRef.current?.click()}
+            className="shrink-0 w-full sm:w-auto"
+          >
+            <UploadIcon size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <span>{isUploading ? `Uploading ${uploadProgress}%…` : 'Select file'}</span>
+          </Button>
         </div>
 
         {isUploading && (
-          <div style={{ maxWidth: '400px', margin: '20px auto 0' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-              <span>Uploading & Parsing...</span>
-              <span>{uploadProgress}%</span>
-            </div>
-            <div style={{ height: '6px', background: 'rgba(255, 255, 255, 0.1)', borderRadius: '3px', overflow: 'hidden' }}>
-              <div style={{
-                height: '100%',
-                width: `${uploadProgress}%`,
-                background: 'linear-gradient(90deg, var(--accent-cyan), var(--accent-blue))',
-                boxShadow: '0 0 10px rgba(0, 242, 254, 0.5)',
-                transition: 'width 0.2s ease',
-              }} />
-            </div>
+          <div className="mt-4 space-y-1">
+            <Progress value={uploadProgress} aria-label="File upload progress" />
           </div>
         )}
 
         {uploadFeedback && (
-          <div style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '8px',
-            marginTop: '16px',
-            padding: '8px 16px',
-            borderRadius: 'var(--radius-pill)',
-            fontSize: '0.8rem',
-            background: uploadFeedback.includes('failed') ? 'rgba(244, 63, 94, 0.15)' : 'rgba(16, 185, 129, 0.15)',
-            border: uploadFeedback.includes('failed') ? '1px solid rgba(244, 63, 94, 0.3)' : '1px solid rgba(16, 185, 129, 0.3)',
-            color: uploadFeedback.includes('failed') ? '#fb7185' : '#34d399',
-          }}>
-            {uploadFeedback.includes('failed') ? <AlertCircle size={14} /> : <CheckCircle2 size={14} />}
-            <span>{uploadFeedback}</span>
+          <div
+            role={uploadFeedback.type === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
+            className={[
+              'mt-4 flex items-center gap-2 rounded-md border px-3 py-2 text-xs',
+              uploadFeedback.type === 'error'
+                ? 'border-blocked/35 bg-blocked-bg text-blocked'
+                : 'border-grounded/35 bg-grounded-bg text-grounded',
+            ].join(' ')}
+          >
+            {uploadFeedback.type === 'error' ? (
+              <BlockedIcon size={15} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />
+            ) : (
+              <CheckIcon size={15} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />
+            )}
+            <span>{uploadFeedback.message}</span>
           </div>
         )}
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px', flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, maxWidth: '420px' }}>
-          <div style={{ position: 'relative', width: '100%' }}>
-            <Search size={16} color="var(--text-tertiary)" style={{ position: 'absolute', left: '14px', top: '13px' }} />
-            <input
-              type="text"
-              placeholder="Search knowledge documents by title or filename..."
-              value={filterQuery}
-              onChange={(e) => dispatch(setFilterQuery(e.target.value))}
-              className="glass-input"
-              style={{ width: '100%', paddingLeft: '40px', fontSize: '0.86rem' }}
-            />
-          </div>
+      {/* Filter Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="relative w-full sm:max-w-sm">
+          <label htmlFor="doc-search-input" className="sr-only">
+            Filter documents
+          </label>
+          <SearchIcon
+            size={15}
+            strokeWidth={ICON_STROKE}
+            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
+            aria-hidden="true"
+          />
+          <input
+            id="doc-search-input"
+            type="text"
+            autoComplete="off"
+            placeholder="Filter by title or filename…"
+            value={filterQuery}
+            onChange={(e) => dispatch(setFilterQuery(e.target.value))}
+            className="w-full min-h-[44px] md:min-h-[38px] rounded-md border border-border bg-surface pl-9 pr-3 py-1.5 text-base md:text-sm text-fg placeholder:text-fg-subtle focus-visible:outline-2 focus-visible:outline-accent"
+          />
         </div>
-
-        <button
-          onClick={loadDocuments}
-          disabled={isLoading}
-          className="btn-ghost"
-          style={{ gap: '6px', fontSize: '0.82rem' }}
-        >
-          <RefreshCw size={14} className={isLoading ? 'animate-spin' : ''} />
-          <span>Refresh Vault</span>
-        </button>
+        <div className="font-mono text-xs text-fg-muted tabular-nums">
+          {filteredDocuments.length} {filteredDocuments.length === 1 ? 'document' : 'documents'}
+        </div>
       </div>
 
-      {filteredDocuments.length === 0 ? (
-        <div className="glass-panel" style={{ padding: '60px 20px', textAlign: 'center' }}>
-          <Database size={36} color="var(--text-tertiary)" style={{ margin: '0 auto 12px' }} />
-          <h4 style={{ fontSize: '1.1rem', color: '#fff', marginBottom: '4px' }}>
-            No documents in this tenant vault
-          </h4>
-          <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-            Upload a PDF, DOCX, CSV, or Markdown file above to start vector indexing.
+      {loadError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-md border border-blocked/35 bg-blocked-bg px-4 py-3 text-xs text-blocked"
+        >
+          <span>{loadError}</span>
+          <Button variant="secondary" size="sm" onClick={loadDocuments}>
+            <RetryIcon size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <span>Retry</span>
+          </Button>
+        </div>
+      )}
+
+      {/* Loading Skeletons */}
+      {isLoading && documents.length === 0 ? (
+        <div className="space-y-2 rounded-lg border border-border bg-surface p-4" aria-busy="true">
+          <Skeleton className="h-10 w-full" />
+          <Skeleton className="h-12 w-full" />
+          <Skeleton className="h-12 w-full" />
+          <Skeleton className="h-12 w-full" />
+        </div>
+      ) : filteredDocuments.length === 0 ? (
+        <div className="rounded-lg border border-border bg-surface px-6 py-12 text-center">
+          <span className="mx-auto mb-3 inline-flex h-11 w-11 items-center justify-center rounded-md border border-border bg-surface-sunken text-fg-muted">
+            <DocumentsIcon size={20} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          </span>
+          <h3 className="text-base font-semibold text-fg">
+            {filterQuery ? 'No matching documents' : 'No documents uploaded yet'}
+          </h3>
+          <p className="mx-auto mt-1 max-w-md text-xs text-fg-muted">
+            {filterQuery
+              ? 'Clear the filter or upload a new file above.'
+              : 'Upload a PDF, DOCX, CSV, Markdown, or TXT document to build your tenant index.'}
           </p>
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: '16px', alignItems: 'start' }}>
-          {filteredDocuments.map((doc) => (
-            <div
-              key={doc.id}
-              className="glass-panel"
-              style={{
-                padding: '20px',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: '16px',
-                background: 'rgba(14, 20, 36, 0.75)',
-                transition: 'all var(--transition-fast)',
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '8px', marginBottom: '8px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1, overflow: 'hidden' }}>
-                    <div style={{
-                      width: '36px',
-                      height: '36px',
-                      borderRadius: '10px',
-                      background: 'rgba(255, 255, 255, 0.04)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0,
-                    }}>
-                      {getFormatIcon(doc.mimeType)}
+        <>
+          {/* Desktop / Tablet Table (768px+) */}
+          <div className="hidden md:block overflow-x-auto rounded-lg border border-border bg-surface">
+            <table className="w-full border-collapse text-left text-sm">
+              <thead className="border-b border-border bg-surface-sunken text-xs font-medium text-fg-subtle">
+                <tr>
+                  <th className="px-4 py-2.5">Name</th>
+                  <th className="px-4 py-2.5">Type</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5">Access</th>
+                  <th className="px-4 py-2.5">Updated</th>
+                  <th className="px-4 py-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {filteredDocuments.map((doc) => {
+                  const ext = getExtensionTag(doc.filename, doc.mimeType);
+                  return (
+                    <tr key={doc.id} className="hover:bg-surface-hover/50 transition-colors">
+                      <td className="px-4 py-3 max-w-[280px]">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <span className="mt-0.5">{renderTypeIcon(doc.mimeType)}</span>
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-fg" title={doc.title}>
+                              {doc.title}
+                            </div>
+                            <div className="truncate font-mono text-xs text-fg-subtle" title={doc.filename}>
+                              {doc.filename}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant="neutral" className="font-mono">
+                            {ext}
+                          </Badge>
+                          <span className="font-mono text-xs text-fg-muted tabular-nums">
+                            {formatBytes(doc.fileSizeBytes)}
+                          </span>
+                        </div>
+                      </td>
+
+                      <td className="px-4 py-3 align-top">{renderStatusCell(doc)}</td>
+
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <Badge variant={doc.isPublicWithinTenant ? 'neutral' : 'caution'}>
+                          {doc.isPublicWithinTenant ? 'Tenant public' : 'Restricted RBAC'}
+                        </Badge>
+                      </td>
+
+                      <td className="px-4 py-3 font-mono text-xs text-fg-muted tabular-nums whitespace-nowrap">
+                        {formatUpdatedDate(doc.updatedAt || doc.createdAt)}
+                      </td>
+
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() =>
+                              dispatch(openPermissionsModal({ docId: doc.id, title: doc.title }))
+                            }
+                            aria-label={`Manage permissions for ${doc.title}`}
+                          >
+                            <PermissionsIcon size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                            <span>Access</span>
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => handleDeleteDoc(doc)}
+                            aria-label={`Delete ${doc.title}`}
+                            className="text-blocked hover:bg-blocked-bg hover:text-blocked"
+                          >
+                            <DeleteIcon size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Mobile Stacked Rows (< 768px) */}
+          <div className="md:hidden divide-y divide-border rounded-lg border border-border bg-surface">
+            {filteredDocuments.map((doc) => {
+              const ext = getExtensionTag(doc.filename, doc.mimeType);
+              return (
+                <div key={doc.id} className="space-y-3 p-4">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <span className="mt-0.5">{renderTypeIcon(doc.mimeType)}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-semibold text-fg">{doc.title}</div>
+                      <div className="truncate font-mono text-xs text-fg-subtle">{doc.filename}</div>
                     </div>
-                    <div style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
-                      <h4
-                        title={doc.title}
-                        style={{
-                          fontSize: '0.94rem',
-                          color: '#fff',
-                          fontWeight: 600,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          margin: 0,
-                        }}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="neutral" className="font-mono">
+                      {ext}
+                    </Badge>
+                    <Badge variant={doc.isPublicWithinTenant ? 'neutral' : 'caution'}>
+                      {doc.isPublicWithinTenant ? 'Tenant public' : 'Restricted RBAC'}
+                    </Badge>
+                    <span className="font-mono text-xs text-fg-muted tabular-nums">
+                      {formatBytes(doc.fileSizeBytes)}
+                    </span>
+                  </div>
+
+                  <div>{renderStatusCell(doc)}</div>
+
+                  <div className="flex items-center justify-between gap-2 border-t border-border pt-2.5">
+                    <span className="font-mono text-[11px] text-fg-subtle tabular-nums">
+                      {formatUpdatedDate(doc.updatedAt || doc.createdAt)}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          dispatch(openPermissionsModal({ docId: doc.id, title: doc.title }))
+                        }
                       >
-                        {doc.title}
-                      </h4>
-                      <span
-                        title={doc.filename}
-                        style={{
-                          fontSize: '0.74rem',
-                          color: 'var(--text-tertiary)',
-                          fontFamily: 'monospace',
-                          display: 'block',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          marginTop: '2px',
-                        }}
+                        <PermissionsIcon size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                        <span>Access</span>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => handleDeleteDoc(doc)}
+                        aria-label={`Delete ${doc.title}`}
+                        className="text-blocked hover:bg-blocked-bg hover:text-blocked"
                       >
-                        {doc.filename}
-                      </span>
+                        <DeleteIcon size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                      </Button>
                     </div>
                   </div>
                 </div>
-
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '10px' }}>
-                  {doc.status === 'READY' && (
-                    <span className="badge badge-ready">
-                      <CheckCircle2 size={11} /> READY
-                    </span>
-                  )}
-                  {doc.status === 'PROCESSING' && (
-                    <span className="badge badge-processing">
-                      <Clock size={11} /> PROCESSING
-                    </span>
-                  )}
-                  {doc.status === 'QUEUED' && (
-                    <span className="badge" style={{ background: 'rgba(0, 242, 254, 0.1)', color: '#00f2fe' }}>
-                      <Clock size={11} /> QUEUED
-                    </span>
-                  )}
-                  {doc.status === 'ERROR' && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedErrorDoc(doc)}
-                      className="badge badge-error"
-                      title="Click to view full error diagnostics"
-                      style={{
-                        cursor: 'pointer',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                        border: '1px solid rgba(244, 63, 94, 0.4)',
-                        background: 'rgba(244, 63, 94, 0.16)',
-                        color: '#fb7185',
-                        padding: '3px 8px',
-                        borderRadius: 'var(--radius-sm)',
-                        fontSize: '0.74rem',
-                        fontWeight: 600,
-                        transition: 'all var(--transition-fast)',
-                      }}
-                      onMouseEnter={(e) => {
-                        e.currentTarget.style.background = 'rgba(244, 63, 94, 0.3)';
-                      }}
-                      onMouseLeave={(e) => {
-                        e.currentTarget.style.background = 'rgba(244, 63, 94, 0.16)';
-                      }}
-                    >
-                      <AlertCircle size={11} /> ERROR (View Log)
-                    </button>
-                  )}
-
-                  {doc.isPublicWithinTenant ? (
-                    <span className="badge" style={{ background: 'rgba(56, 189, 248, 0.1)', color: '#38bdf8' }}>
-                      <Globe size={11} /> PUBLIC TENANT
-                    </span>
-                  ) : (
-                    <span className="badge" style={{ background: 'rgba(245, 158, 11, 0.1)', color: '#fbbf24' }}>
-                      <Lock size={11} /> RESTRICTED RBAC
-                    </span>
-                  )}
-
-                  <span className="glass-pill" style={{ padding: '2px 8px', fontSize: '0.72rem', color: 'var(--text-tertiary)' }}>
-                    {formatBytes(doc.fileSizeBytes)}
-                  </span>
-                </div>
-              </div>
-
-              <div style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                paddingTop: '12px',
-                borderTop: '1px solid var(--border-subtle)',
-              }}>
-                <button
-                  onClick={() => dispatch(openPermissionsModal({ docId: doc.id, title: doc.title }))}
-                  className="btn-ghost"
-                  style={{ gap: '6px', fontSize: '0.78rem', padding: '6px 12px' }}
-                >
-                  <Shield size={14} color="#c084fc" />
-                  <span>Access Control</span>
-                </button>
-
-                <button
-                  onClick={() => handleDeleteDoc(doc.id, doc.title)}
-                  className="btn-ghost"
-                  style={{ padding: '6px', color: '#fb7185' }}
-                  title="Delete Document"
-                >
-                  <Trash2 size={15} />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {selectedErrorDoc && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 100,
-            background: 'rgba(0, 0, 0, 0.75)',
-            backdropFilter: 'blur(10px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '20px',
-          }}
-          onClick={() => setSelectedErrorDoc(null)}
-        >
-          <div
-            className="glass-panel"
-            style={{
-              maxWidth: '560px',
-              width: '100%',
-              background: 'rgba(14, 20, 36, 0.95)',
-              border: '1px solid rgba(244, 63, 94, 0.35)',
-              boxShadow: '0 0 40px rgba(244, 63, 94, 0.25)',
-              padding: '24px',
-              borderRadius: 'var(--radius-lg)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '16px',
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <div style={{
-                  width: '36px',
-                  height: '36px',
-                  borderRadius: '10px',
-                  background: 'rgba(244, 63, 94, 0.15)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: '#fb7185',
-                }}>
-                  <AlertCircle size={20} />
-                </div>
-                <div>
-                  <h3 style={{ fontSize: '1.05rem', color: '#fff', fontWeight: 600 }}>
-                    Ingestion Pipeline Diagnostic
-                  </h3>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>
-                    DOCUMENT EMBEDDING EXCEPTION
-                  </span>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedErrorDoc(null)}
-                className="btn-ghost"
-                style={{ padding: '6px' }}
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <div style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '10px 14px', borderRadius: 'var(--radius-md)' }}>
-              <div style={{ fontSize: '0.84rem', color: '#f8fafc', fontWeight: 600 }}>
-                {selectedErrorDoc.filename}
-              </div>
-              <div style={{ fontSize: '0.74rem', color: 'var(--text-tertiary)', fontFamily: 'monospace' }}>
-                Document ID: {selectedErrorDoc.id}
-              </div>
-            </div>
-
-            <div>
-              <label style={{ fontSize: '0.74rem', color: 'var(--text-tertiary)', letterSpacing: '0.04em', display: 'block', marginBottom: '6px' }}>
-                ERROR DETAILS & RATE LIMIT LOG
-              </label>
-              <pre style={{
-                background: 'rgba(6, 10, 18, 0.9)',
-                border: '1px solid rgba(244, 63, 94, 0.25)',
-                borderRadius: 'var(--radius-md)',
-                padding: '14px',
-                fontSize: '0.78rem',
-                color: '#fca5a5',
-                lineHeight: 1.5,
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-                maxHeight: '220px',
-                overflowY: 'auto',
-                fontFamily: 'monospace',
-              }}>
-                {selectedErrorDoc.errorMessage || 'Unknown ingestion exception occurred.'}
-              </pre>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px' }}>
-              <button
-                type="button"
-                onClick={() => setSelectedErrorDoc(null)}
-                className="btn-primary"
-                style={{ padding: '8px 20px', fontSize: '0.84rem' }}
-              >
-                Close
-              </button>
-            </div>
+              );
+            })}
           </div>
-        </div>
+        </>
       )}
+
+      {/* Error Diagnostic Dialog */}
+      <Dialog
+        open={Boolean(selectedErrorDoc)}
+        onOpenChange={(open) => {
+          if (!open) setSelectedErrorDoc(null);
+        }}
+      >
+        <DialogContent
+          variant="responsive-sheet"
+          closeLabel="Close error details"
+          className="md:max-w-[560px]"
+        >
+          {selectedErrorDoc && (
+            <>
+              <div className="flex items-start gap-3 pr-8">
+                <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-blocked/35 bg-blocked-bg text-blocked">
+                  <BlockedIcon size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <DialogTitle className="font-display text-lg font-bold text-fg">
+                    Ingestion failure details
+                  </DialogTitle>
+                  <DialogDescription className="truncate font-mono text-xs text-fg-muted">
+                    {selectedErrorDoc.filename}
+                  </DialogDescription>
+                </div>
+              </div>
+
+              <div className="mt-4 space-y-3">
+                <div className="rounded-md border border-border bg-surface-sunken px-3 py-2 font-mono text-xs text-fg-muted break-all">
+                  doc:{selectedErrorDoc.id}
+                </div>
+
+                <div>
+                  <h3 className="mb-1 text-xs font-medium text-fg-subtle">
+                    Worker exception log
+                  </h3>
+                  <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-blocked/35 bg-surface-sunken p-3 font-mono text-xs text-blocked">
+                    {selectedErrorDoc.errorMessage || 'Unknown ingestion error occurred.'}
+                  </pre>
+                </div>
+              </div>
+
+              <div className="mt-5 flex flex-wrap justify-end gap-2">
+                <Button variant="secondary" size="md" onClick={() => setSelectedErrorDoc(null)}>
+                  Close
+                </Button>
+                <Button
+                  variant="primary"
+                  size="md"
+                  onClick={() => {
+                    setSelectedErrorDoc(null);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <RetryIcon size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  <span>Re-upload file</span>
+                </Button>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

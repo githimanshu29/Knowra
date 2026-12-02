@@ -48,7 +48,7 @@ export const DropdownMenuItem = React.forwardRef<
   <RadixDropdown.Item
     ref={ref}
     className={[
-      'flex min-h-[38px] md:min-h-[32px] select-none items-center gap-2 rounded-md px-2.5 py-1.5 text-sm text-fg outline-none cursor-pointer',
+      'flex min-h-[44px] md:min-h-[32px] select-none items-center gap-2 rounded-md px-2.5 py-1.5 text-sm text-fg focus-visible:outline-2 focus-visible:outline-accent cursor-pointer',
       'data-[highlighted]:bg-surface-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
       className,
     ].join(' ')}
