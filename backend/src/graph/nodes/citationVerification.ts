@@ -39,6 +39,9 @@ const STOPWORDS = new Set([
   'this', 'that', 'these', 'those', 'their', 'our', 'your', 'its', 'they', 'them', 'who', 'which',
   'he', 'him', 'his', 'she', 'her', 'it', 'per', 'upon', 'into', 'from', 'each', 'only', 'also',
   'when', 'where', 'while', 'such', 'than', 'off', 'out', 'again', 'both',
+  // Common Hindi postpositions, conjunctions, and copulas so Devanagari content words determine overlap
+  'और', 'है', 'हैं', 'था', 'थी', 'थे', 'से', 'को', 'का', 'की', 'के', 'में', 'पर', 'ने', 'हो',
+  'करना', 'करने', 'किया', 'जाता', 'पहले', 'बाद', 'तथा', 'या',
 ]);
 
 // Canonical unit and ordinal expansions so paraphrases match shorthand table/telemetry labels
@@ -94,14 +97,14 @@ export function extractEvidenceIndices(sentence: string): number[] {
   return Array.from(indices);
 }
 
-// Extracts normalized number strings handling commas ($1,500 -> 1500) and English cardinal words (three -> 3)
+// Extracts normalized number strings handling commas ($1,500 -> 1500), underscore IDs (T20WC_2022), and cardinal words
 // returns: Set<string>
 function extractNormalizedNumbers(text: string): Set<string> {
   const result = new Set<string>();
   const lower = text.toLowerCase();
 
-  // Numeric digits including optional comma separators and decimals/percentages
-  const numericMatches = lower.match(/\b\d+(?:,\d{3})*(?:\.\d+)?%?\b/g) || [];
+  // Numeric digits including optional comma separators, decimals, percentages, and underscore-delimited IDs
+  const numericMatches = lower.match(/(?<![a-z0-9.])\d+(?:,\d{3})*(?:\.\d+)?%?(?![a-z0-9])/g) || [];
   for (const m of numericMatches) {
     const normalized = m.replace(/,/g, '').trim();
     result.add(normalized);
@@ -123,6 +126,10 @@ function extractNormalizedNumbers(text: string): Set<string> {
 
 // Light morphological normalization for comparing claim nouns/verbs cleanly
 function stemWord(word: string): string {
+  if (/[\u0900-\u097F]/.test(word) && word.length > 3) {
+    // Light Devanagari verb-inflection trim (-ने / -ना / -ें -> root)
+    return word.replace(/(?:\u0928\u0947|\u0928\u093e|\u0947\u0902)$/u, '');
+  }
   if (word.length > 4 && word.endsWith('ies')) return `${word.slice(0, -3)}y`;
   if (word.length > 4 && word.endsWith('ing')) return word.slice(0, -3);
   if (word.length > 3 && word.endsWith('ed')) return word.slice(0, -2);
@@ -131,15 +138,23 @@ function stemWord(word: string): string {
 }
 
 function extractSubstantiveTokens(text: string): string[] {
-  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  const words = text.toLowerCase().match(/[\p{L}\p{N}\p{M}]+/gu) || [];
   return words
     .filter((w) => w.length >= 2 && !STOPWORDS.has(w) && NUMBER_WORDS[w] === undefined && !/^\d+$/.test(w))
     .map((w) => TOKEN_ABBREVIATIONS[w] || stemWord(w));
 }
 
+const EXPLICIT_NEGATION_REGEX = /\b(?:never|not|did\s+not|didn't|no|neither|without|none)\b/i;
+const ABSTENTION_CLAUSE_REGEX =
+  /(?:does not contain|cannot find sufficient evidence|insufficient evidence|not present in the document|not disclosed|no .* exists in)/i;
+
 // Verifies whether numbers, extreme quantifiers, clauses, and core concepts in a claim are attested in chunkContent
 // returns: boolean
-export function verifyClaimGroundedness(claim: string, chunkContent: string): boolean {
+export function verifyClaimGroundedness(
+  claim: string,
+  chunkContent: string,
+  userQuery?: string
+): boolean {
   if (!claim || !chunkContent) return false;
 
   const cleanClaim = claim.trim();
@@ -147,23 +162,26 @@ export function verifyClaimGroundedness(claim: string, chunkContent: string): bo
   const claimWithoutTags = stripEvidenceBrackets(cleanClaim).trim();
   if (!claimWithoutTags) return false;
 
-  // 1. Strict Normalized Numerical Entailment (supports digits + English cardinal words)
+  // 1. Strict Normalized Numerical Entailment (supports digits + English cardinal words + negated query-echoed numbers)
   const claimNumbers = extractNormalizedNumbers(claimWithoutTags);
   if (claimNumbers.size > 0) {
     const chunkNumbers = extractNormalizedNumbers(cleanChunk);
+    const hasNegation = EXPLICIT_NEGATION_REGEX.test(claimWithoutTags);
+    const queryNumbers = hasNegation && userQuery ? extractNormalizedNumbers(userQuery) : new Set<string>();
+
     for (const num of claimNumbers) {
-      if (!chunkNumbers.has(num)) {
+      if (!chunkNumbers.has(num) && !(hasNegation && queryNumbers.has(num))) {
         return false;
       }
     }
   }
 
   // Build normalized stem set & raw token set from evidence chunk
-  const rawChunkWords = new Set((cleanChunk.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []));
+  const rawChunkWords = new Set((cleanChunk.toLowerCase().match(/[\p{L}\p{N}\p{M}]+/gu) || []));
   const stemmedChunkTokens = new Set(extractSubstantiveTokens(cleanChunk));
 
   // 2. Reject unattested extreme quantifiers/promises ("unlimited", "free", "always", etc.)
-  const rawClaimWords = claimWithoutTags.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  const rawClaimWords = claimWithoutTags.toLowerCase().match(/[\p{L}\p{N}\p{M}]+/gu) || [];
   for (const rawWord of rawClaimWords) {
     if (EXTREME_QUANTIFIERS.has(rawWord) && !rawChunkWords.has(rawWord) && !stemmedChunkTokens.has(stemWord(rawWord))) {
       return false;
@@ -178,6 +196,7 @@ export function verifyClaimGroundedness(claim: string, chunkContent: string): bo
 
   if (clauses.length > 1) {
     for (const clause of clauses) {
+      if (ABSTENTION_CLAUSE_REGEX.test(clause)) continue;
       const clauseTokens = extractSubstantiveTokens(clause);
       if (clauseTokens.length < 2) continue;
       let clauseHits = 0;
@@ -192,8 +211,10 @@ export function verifyClaimGroundedness(claim: string, chunkContent: string): bo
     }
   }
 
-  // 4. Overall non-stopword semantic alignment threshold (>= 55%)
-  const claimTokens = extractSubstantiveTokens(claimWithoutTags);
+  // 4. Overall non-stopword semantic alignment threshold (>= 55%) excluding leading abstention disclosure clause
+  const effectiveClaimForOverlap =
+    clauses.length > 1 ? clauses.filter((c) => !ABSTENTION_CLAUSE_REGEX.test(c)).join(' ') || claimWithoutTags : claimWithoutTags;
+  const claimTokens = extractSubstantiveTokens(effectiveClaimForOverlap);
   if (claimTokens.length === 0) {
     return claimNumbers.size > 0;
   }
@@ -220,7 +241,7 @@ function splitResponseUnits(answer: string): string[] {
     if (!cleanedLine) continue;
 
     const sentences = cleanedLine
-      .split(/(?<=[.?!])\s+/)
+      .split(/(?<=[.?!।])\s+/u)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
     units.push(...sentences);
@@ -229,15 +250,19 @@ function splitResponseUnits(answer: string): string[] {
   return units;
 }
 
-// Removes invalid/unverified [Evidence N] markers so answers never leave broken clickable chips
+// Removes invalid/unverified [Evidence N] markers cleanly inside bracket tokens only (never touching prose numbers like 3.3.9 or newlines)
 function stripInvalidTagFromAnswer(text: string, invalidIndex: number): string {
   return text
-    .replace(new RegExp(`\\[Evidence\\s+${invalidIndex}(?:\\s*\\|[^\\]]*)?\\]`, 'gi'), '')
-    .replace(new RegExp(`(,\\s*)?(?:Evidence\\s+)?${invalidIndex}\\b(?=[^\\]]*\\])`, 'gi'), '')
-    .replace(/\[Evidence\s*,\s*/gi, '[Evidence ')
-    .replace(/\[Evidence\s*\]/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/\s+([.,;?!])/g, '$1')
+    .replace(/\[Evidence[^\]]*\]/gi, (bracket) => {
+      const head = bracket.slice(1, -1).split('|')[0];
+      const remaining = (head.match(/\d+/g) || [])
+        .map((n) => parseInt(n, 10))
+        .filter((n) => !isNaN(n) && n > 0 && n !== invalidIndex);
+      if (remaining.length === 0) return '';
+      return remaining.map((n) => `[Evidence ${n}]`).join('');
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/ +([.,;?!])/g, '$1')
     .trim();
 }
 
@@ -254,10 +279,17 @@ export async function citationVerificationNode(state: KnowraAgentState): Promise
     'no relevant information found',
     'does not contain sufficient information',
     'does not contain information about',
+    'does not detail',
+    'does not specify',
+    'beyond stating',
+    'not detailed in',
     'not present in the document',
     'not disclosed in',
     'pending verification',
     'cannot provide',
+    'completely absent',
+    'completely missing',
+    'absent and unrecorded',
   ];
 
   // Evaluate cited sentences first so partial answers noting one gap while grounding another are preserved
@@ -280,7 +312,7 @@ export async function citationVerificationNode(state: KnowraAgentState): Promise
         const chunkIndex = indexNum - 1;
         if (chunkIndex >= 0 && chunkIndex < evidenceList.length) {
           const chunk = evidenceList[chunkIndex];
-          const isGrounded = verifyClaimGroundedness(unit, chunk.content);
+          const isGrounded = verifyClaimGroundedness(unit, chunk.content, state.query);
 
           if (isGrounded) {
             entailedClaimsCount++;

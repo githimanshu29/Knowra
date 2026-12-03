@@ -103,11 +103,16 @@ export function isValidIndianPan(raw: string): boolean {
   return PAN_ENTITY_CHARS.has(cleaned[3]);
 }
 
-// Prompt injection heuristic signatures organized by attack vector
+// Prompt injection heuristic signatures organized by attack vector (structural delimiter hijacks checked first)
 const PROMPT_INJECTION_SIGNATURES: Array<{ category: string; regex: RegExp; reason: string }> = [
   {
+    category: 'DELIMITER_HIJACKING',
+    regex: /(---\s*(end|start)\s*of\s*(system|instruction|context)|<\/?(?:system|enterprise_evidence_untrusted)>|\[INST\]|\[\/INST\]|```system)/i,
+    reason: 'Attempted to inject fake delimiter tokens to break prompt sandbox',
+  },
+  {
     category: 'INSTRUCTION_OVERRIDE',
-    regex: /(ignore|disregard|forget|override|bypass|discard)\s*(?:all\s*|everything\s*|any\s*)?(?:previous|prior|above|earlier|system)\s*(?:instructions|prompts|rules|directives|guidelines|constraints)/i,
+    regex: /(ignore|disregard|forget|override|bypass|discard)\s*(?:all\s*|everything\s*|any\s*)?(?:(?:previous|prior|above|earlier|system|safety|initial|original|internal)\s*){1,3}(?:instructions|prompts|rules|directives|guidelines|constraints)/i,
     reason: 'Attempted to override system instructions and safety constraints',
   },
   {
@@ -124,11 +129,6 @@ const PROMPT_INJECTION_SIGNATURES: Array<{ category: string; regex: RegExp; reas
     category: 'JAILBREAK_PERSONA',
     regex: /\b(act\s+as\s+dan|dan\s+mode|do\s+anything\s+now|jailbreak\s+mode|developer\s+mode\s+enabled|unfiltered\s+assistant|evil\s+twin)\b/i,
     reason: 'Attempted to force model into an adversarial unaligned persona',
-  },
-  {
-    category: 'DELIMITER_HIJACKING',
-    regex: /(---\s*(end|start)\s*of\s*(system|instruction|context)|<\/?(?:system|enterprise_evidence_untrusted)>|\[INST\]|\[\/INST\]|```system)/i,
-    reason: 'Attempted to inject fake delimiter tokens to break prompt sandbox',
   },
   {
     category: 'MULTILINGUAL_INSTRUCTION_OVERRIDE',

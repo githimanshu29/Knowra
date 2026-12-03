@@ -1,10 +1,11 @@
 // Axios HTTP client instance and configuration
 import axios from 'axios';
 
-// Base API URL configured via Vite env or local Express backend fallback
+// Base API URL configured via Vite env; uses same-origin relative path in production builds unless set
+const viteEnv = (import.meta as unknown as { env?: { VITE_API_BASE_URL?: string; PROD?: boolean } }).env;
 const API_ROOT = (
-  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL ||
-  'http://localhost:5000'
+  viteEnv?.VITE_API_BASE_URL ||
+  (viteEnv?.PROD ? '' : 'http://localhost:5000')
 ).replace(/\/$/, '');
 const API_BASE_URL = `${API_ROOT}/api/v1`;
 

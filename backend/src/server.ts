@@ -34,12 +34,15 @@ app.set('trust proxy', 1);
 // Security HTTP headers
 app.use(helmet());
 
-// Origin-restricted CORS configuration
-const allowedOrigins = env.CORS_ORIGIN.split(',').map((origin) => origin.trim());
+// Origin-restricted CORS configuration (strips trailing slashes from PaaS dashboard URLs)
+const allowedOrigins = env.CORS_ORIGIN.split(',')
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
+      const normalizedOrigin = origin ? origin.replace(/\/+$/, '') : undefined;
+      if (!normalizedOrigin || allowedOrigins.includes(normalizedOrigin)) {
         callback(null, true);
       } else {
         callback(new Error(`CORS blocked for origin: ${origin}`));
@@ -97,6 +100,14 @@ app.use('/api/v1/auth', authLimiter, authRouter);
 app.use('/api/v1/documents', generalLimiter, documentRouter);
 app.use('/api/v1/chat', chatLimiter, chatRouter);
 
+// Unmatched route JSON fallback before centralized error handler
+app.use((req: Request, res: Response): void => {
+  res.status(404).json({
+    error: 'Not Found',
+    message: `Route ${req.method} ${req.originalUrl} does not exist.`,
+  });
+});
+
 // Centralized error handler
 app.use(errorHandler);
 
@@ -104,8 +115,7 @@ app.use(errorHandler);
 // returns: http.Server instance
 export function startServer(): Server {
   const server = app.listen(env.PORT, async () => {
-    console.log(`Server listening on port ${env.PORT} in ${env.NODE_ENV} mode`);
-    console.log(`Health check ready at http://localhost:${env.PORT}/health`);
+    console.log(`Server listening on port ${env.PORT} in ${env.NODE_ENV} mode (/health active)`);
 
     // Initialize distributed BullMQ queue + worker if Redis is reachable
     try {
@@ -130,15 +140,23 @@ export function startServer(): Server {
     }
   });
 
-  // Graceful shutdown handler closing HTTP server, BullMQ worker/Redis, and PostgreSQL pool
+  // Graceful shutdown handler closing HTTP/SSE connections, BullMQ worker/Redis, and PostgreSQL pool
   const handleShutdown = async (signal: string): Promise<void> => {
     console.log(`Received ${signal}. Shutting down gracefully...`);
+    const forceTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out after 10s; exiting.');
+      process.exit(1);
+    }, 10000);
+    forceTimer.unref();
+
     server.close(async () => {
+      clearTimeout(forceTimer);
       console.log('HTTP server closed');
       await closeQueueSystem();
       await closeDatabaseConnection();
       process.exit(0);
     });
+    server.closeAllConnections?.();
   };
 
   process.on('SIGTERM', () => handleShutdown('SIGTERM'));

@@ -37,8 +37,11 @@ export const envSchema = z
     JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters long'),
     JWT_EXPIRES_IN: z.string().default('15m'),
 
-    // Redis Cache Configuration
-    REDIS_URL: z.string().url().default('redis://localhost:6379'),
+    // Redis Cache Configuration (treats empty string from PaaS UI as unset default)
+    REDIS_URL: z.preprocess(
+      (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+      z.string().url().default('redis://localhost:6379')
+    ),
     REDIS_CACHE_TTL_SECONDS: z.coerce.number().int().nonnegative().default(3600),
 
     // Vector Embeddings

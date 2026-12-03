@@ -108,7 +108,18 @@ export async function processIngestionJob(
       .where(eq(documents.id, docRecord.id));
 
     // 2. Read file binary buffer from storage
-    const fileBuffer = await readFile(docRecord.storagePath);
+    let fileBuffer: Buffer;
+    try {
+      fileBuffer = await readFile(docRecord.storagePath);
+    } catch (readErr) {
+      const code = (readErr as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        throw new Error(
+          `Uploaded file not found on disk (${docRecord.filename}); if container restarted mid-queue, please re-upload.`
+        );
+      }
+      throw readErr;
+    }
 
     // 3. Parse file into semantic blocks (30%)
     await db

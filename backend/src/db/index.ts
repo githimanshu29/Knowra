@@ -11,14 +11,23 @@ import * as schema from './schema/index.js';
 const { Pool } = pg;
 
 // TypeScript Concept: Dynamic SSL Configuration for Cloud Databases
-// Neon, Supabase, and AWS RDS enforce TLS encryption
+// Neon, Supabase, AWS RDS, Railway, Fly, DigitalOcean, and cloud production databases enforce TLS encryption
 const requiresSsl =
   env.DATABASE_URL.includes('neon.tech') ||
   env.DATABASE_URL.includes('supabase') ||
+  env.DATABASE_URL.includes('amazonaws.com') ||
+  env.DATABASE_URL.includes('rlwy.net') ||
+  env.DATABASE_URL.includes('digitalocean.com') ||
+  env.DATABASE_URL.includes('fly.dev') ||
+  env.DATABASE_URL.includes('cockroachlabs.cloud') ||
   env.DATABASE_URL.includes('sslmode=require') ||
+  env.DATABASE_URL.includes('sslmode=verify-full') ||
   env.DATABASE_URL.includes('ssl=true') ||
   env.DATABASE_URL.includes('render.com') ||
-  env.DATABASE_URL.includes('aivencloud.com');
+  env.DATABASE_URL.includes('aivencloud.com') ||
+  (env.NODE_ENV === 'production' &&
+    !env.DATABASE_URL.includes('localhost') &&
+    !env.DATABASE_URL.includes('127.0.0.1'));
 
 // PostgreSQL connection pool configuration
 export const pool = new Pool({
@@ -68,15 +77,13 @@ export async function checkDatabaseConnection(): Promise<boolean> {
   try {
     const client = await pool.connect();
     try {
-      // Simple SELECT 1 query execute karke health check karte hain
       await client.query('SELECT 1');
-      console.log('✅✅✅✅PostgreSQL connection success');
       return true;
     } finally {
       client.release();
     }
   } catch (error) {
-    console.error('❌❌❌PostgreSQL connection check failed:', (error as Error).message);
+    console.error('PostgreSQL connection check failed:', (error as Error).message);
     return false;
   }
 }

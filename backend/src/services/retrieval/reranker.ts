@@ -43,11 +43,11 @@ export interface CompressedContext {
   deduplicatedParentCount: number;
 }
 
-// Extracts Unicode letter/number whole-word tokens excluding short noise and English stopwords
+// Extracts Unicode letter/number/combining-mark whole-word tokens excluding short noise and English stopwords
 // returns: string[]
 export function extractUnicodeWords(text: string): string[] {
   if (!text) return [];
-  const raw = text.toLowerCase().match(/[\p{L}\p{N}]+/gu);
+  const raw = text.toLowerCase().match(/[\p{L}\p{N}\p{M}]+/gu);
   if (!raw) return [];
   return raw.filter((w) => w.length >= 2 && !RERANK_STOPWORDS.has(w));
 }
