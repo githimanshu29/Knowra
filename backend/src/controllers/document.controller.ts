@@ -11,11 +11,11 @@ import { documentPermissions, documentVersions, documents, ingestionJobs, roles,
 // Zod document input validation schemas
 import { addDocumentPermissionSchema, updateDocumentAccessSchema } from '../schemas/document.schema.js';
 // File storage helpers
-import { computeFileHash, saveFile } from '../services/storage.service.js';
+import { computeFileHash, deleteFile, saveFile } from '../services/storage.service.js';
 // Background ingestion worker trigger
 import { triggerIngestionWorker } from '../services/ingestion/worker.js';
-// Upload magic bytes validator
-import { validateFileMagicBytes } from '../middleware/upload.js';
+// Upload magic bytes and MIME normalization helpers
+import { resolveCanonicalMimeType, validateFileMagicBytes } from '../middleware/upload.js';
 
 // Helper to verify if a user has read permission on a document
 // returns: Promise<boolean>
@@ -56,12 +56,16 @@ export async function uploadDocument(req: Request, res: Response, next: NextFunc
       return;
     }
 
+    // Resolve canonical MIME type accounting for Windows/Chrome CSV & Markdown quirks
+    const canonicalMime = resolveCanonicalMimeType(req.file.originalname, req.file.mimetype);
+    req.file.mimetype = canonicalMime;
+
     // Magic bytes verification
-    const isValidMagic = validateFileMagicBytes(req.file.buffer, req.file.mimetype);
+    const isValidMagic = validateFileMagicBytes(req.file.buffer, canonicalMime);
     if (!isValidMagic) {
       res.status(400).json({
         error: 'Bad Request',
-        message: `File binary signature does not match declared MIME type: ${req.file.mimetype}`,
+        message: `File binary signature does not match declared MIME type: ${canonicalMime}`,
       });
       return;
     }
@@ -72,14 +76,15 @@ export async function uploadDocument(req: Request, res: Response, next: NextFunc
     const isSuperAdmin = Boolean(req.user!.isSuperAdmin);
     const contentHash = computeFileHash(req.file.buffer);
 
-    // Check for existing document with identical content hash within tenant
-    const existingDoc = await db.query.documents.findFirst({
+    // Check for active non-failed document with identical content hash within tenant
+    const existingDocs = await db.query.documents.findMany({
       where: and(eq(documents.tenantId, tenantId), eq(documents.contentHash, contentHash)),
     });
+    const existingActiveDoc = existingDocs.find((d) => d.status !== 'ERROR');
 
-    if (existingDoc) {
+    if (existingActiveDoc) {
       const canAccessExisting = await userHasDocumentAccess(
-        existingDoc.id,
+        existingActiveDoc.id,
         userId,
         roleIds,
         isSuperAdmin
@@ -89,9 +94,9 @@ export async function uploadDocument(req: Request, res: Response, next: NextFunc
       if (canAccessExisting) {
         res.status(200).json({
           message: 'Duplicate document: file already uploaded with identical content hash',
-          documentId: existingDoc.id,
-          filename: existingDoc.filename,
-          status: existingDoc.status,
+          documentId: existingActiveDoc.id,
+          filename: existingActiveDoc.filename,
+          status: existingActiveDoc.status,
         });
         return;
       }
@@ -165,6 +170,11 @@ export async function listDocuments(req: Request, res: Response, next: NextFunct
     const roleIds = req.user!.roleIds || [];
     const isSuperAdmin = Boolean(req.user!.isSuperAdmin);
 
+    const rawLimit = Number(req.query.limit ?? 50);
+    const rawOffset = Number(req.query.offset ?? 0);
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+
     let docsList;
 
     if (isSuperAdmin) {
@@ -172,6 +182,8 @@ export async function listDocuments(req: Request, res: Response, next: NextFunct
       docsList = await db.query.documents.findMany({
         where: eq(documents.tenantId, tenantId),
         orderBy: [desc(documents.createdAt)],
+        limit,
+        offset,
       });
     } else {
       // Non-admins only see public documents, documents they created, or documents explicitly shared with them or their roles
@@ -194,6 +206,8 @@ export async function listDocuments(req: Request, res: Response, next: NextFunct
           )
         ),
         orderBy: [desc(documents.createdAt)],
+        limit,
+        offset,
       });
     }
 
@@ -224,12 +238,39 @@ export async function getDocumentDetails(req: Request, res: Response, next: Next
 
     const docDetails = await db.query.documents.findFirst({
       where: and(eq(documents.id, documentId), eq(documents.tenantId, tenantId)),
+      columns: {
+        id: true,
+        tenantId: true,
+        createdBy: true,
+        title: true,
+        filename: true,
+        mimeType: true,
+        fileSizeBytes: true,
+        contentHash: true,
+        isPublicWithinTenant: true,
+        status: true,
+        errorMessage: true,
+        createdAt: true,
+        updatedAt: true,
+      },
       with: {
         versions: true,
         permissions: {
           with: {
-            role: true,
-            user: true,
+            role: {
+              columns: {
+                id: true,
+                name: true,
+                description: true,
+              },
+            },
+            user: {
+              columns: {
+                id: true,
+                email: true,
+                fullName: true,
+              },
+            },
           },
         },
         ingestionJobs: true,
@@ -248,10 +289,7 @@ export async function getDocumentDetails(req: Request, res: Response, next: Next
       return;
     }
 
-    // Strip storagePath
-    const { storagePath, ...safeDoc } = docDetails;
-
-    res.status(200).json({ document: safeDoc });
+    res.status(200).json({ document: docDetails });
   } catch (error) {
     next(error);
   }
@@ -427,17 +465,13 @@ export async function deleteDocument(req: Request, res: Response, next: NextFunc
       return;
     }
 
-    // Delete physical file from storage if it exists
-    if (doc.storagePath) {
-      try {
-        await fs.unlink(doc.storagePath);
-      } catch {
-        // File may have already been removed or missing from disk
-      }
-    }
+    // Remove database row first (cascades versions, permissions, chunks, jobs atomically)
+    await db.delete(documents).where(and(eq(documents.id, documentId), eq(documents.tenantId, tenantId)));
 
-    // Cascade deletes in database
-    await db.delete(documents).where(eq(documents.id, documentId));
+    // Clean up physical file after database delete succeeds
+    if (doc.storagePath) {
+      await deleteFile(doc.storagePath);
+    }
 
     res.status(200).json({ success: true, message: 'Document deleted successfully' });
   } catch (error) {

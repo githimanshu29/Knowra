@@ -3,14 +3,22 @@ import { env } from '../../config/env.js';
 // HybridSearchResult type from hybrid search engine
 import { HybridSearchResult } from './hybridSearch.js';
 
+// Common stopwords excluded from exact word overlap scoring
+const RERANK_STOPWORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'in', 'on', 'at', 'to', 'for', 'of', 'by', 'with',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
+  'what', 'which', 'who', 'whom', 'whose', 'when', 'where', 'why', 'how', 'can', 'could', 'would',
+  'should', 'will', 'shall', 'may', 'might', 'this', 'that', 'these', 'those', 'our', 'your', 'my',
+]);
+
 // TypeScript Concept: Interface
-// Represents an individually scored candidate chunk after cross-encoder evaluation
+// Represents an individually scored candidate chunk after cross-encoder or fused relevance evaluation
 export interface RerankedCandidate {
   id: string;
   tenantId: string;
   documentId: string;
-  documentTitle: string;
-  documentFilename: string;
+  documentTitle?: string;
+  documentFilename?: string;
   versionId: string;
   parentChunkId: string | null;
   chunkIndex: number;
@@ -35,74 +43,91 @@ export interface CompressedContext {
   deduplicatedParentCount: number;
 }
 
-// Tokenizes text into lowercase alphanumeric words
+// Extracts Unicode letter/number whole-word tokens excluding short noise and English stopwords
 // returns: string[]
-function extractWords(text: string): string[] {
+export function extractUnicodeWords(text: string): string[] {
   if (!text) return [];
-  const words = text.toLowerCase().match(/\b[a-z0-9]+\b/g);
-  return words ? words : [];
+  const raw = text.toLowerCase().match(/[\p{L}\p{N}]+/gu);
+  if (!raw) return [];
+  return raw.filter((w) => w.length >= 2 && !RERANK_STOPWORDS.has(w));
 }
 
-// Calculates term coverage, bigram phrase match, and heading context heuristic score
-// returns: number
-function calculateCrossScore(query: string, content: string, headingPath: string | null): number {
-  const queryTokens = extractWords(query);
-  if (queryTokens.length === 0) return 0.5;
+// Deduplicates hybrid search results by macro parentChunkId BEFORE reranking so reranker slots are never wasted
+// returns: HybridSearchResult[]
+export function deduplicateByParentBeforeRerank(candidates: HybridSearchResult[]): HybridSearchResult[] {
+  const seenParents = new Set<string>();
+  const deduped: HybridSearchResult[] = [];
 
-  const contentLower = content.toLowerCase();
-  const headingLower = headingPath ? headingPath.toLowerCase() : '';
-
-  // 1. Compute single-word term coverage
-  let matchedTokens = 0;
-  for (const token of queryTokens) {
-    if (contentLower.includes(token) || headingLower.includes(token)) {
-      matchedTokens++;
+  for (const cand of candidates) {
+    const dedupeKey = cand.parentChunkId ? `parent:${cand.parentChunkId}` : `chunk:${cand.id}`;
+    if (seenParents.has(dedupeKey)) {
+      continue;
     }
-  }
-  const termCoverage = matchedTokens / queryTokens.length;
-
-  // 2. Compute bigram phrase match
-  let bigramMatches = 0;
-  let totalBigrams = 0;
-  for (let i = 0; i < queryTokens.length - 1; i++) {
-    totalBigrams++;
-    const bigram = `${queryTokens[i]} ${queryTokens[i + 1]}`;
-    if (contentLower.includes(bigram) || headingLower.includes(bigram)) {
-      bigramMatches++;
-    }
-  }
-  const bigramScore = totalBigrams > 0 ? bigramMatches / totalBigrams : termCoverage;
-
-  // 3. Compute heading path context relevance bonus
-  let headingBonus = 0;
-  if (headingPath) {
-    for (const token of queryTokens) {
-      if (headingLower.includes(token)) {
-        headingBonus += 0.05;
-      }
-    }
+    seenParents.add(dedupeKey);
+    deduped.push(cand);
   }
 
-  // 4. Weighted combination bounded between 0 and 1
-  const rawScore = termCoverage * 0.55 + bigramScore * 0.35 + Math.min(0.1, headingBonus);
-  return Math.min(1.0, Math.max(0.01, rawScore));
+  return deduped;
 }
 
-// Evaluates candidate chunks using Cohere API or high-precision cross-scoring fallback
+// Computes exact whole-word lexical precision signal combined with RRF and cosine signal (never substring .includes())
+// Preserves semantic RRF ranking order for non-ASCII / paraphrased hits instead of flattening to 0.5
+function computeCalibratedRelevanceScore(query: string, candidate: HybridSearchResult): number {
+  const queryWords = extractUnicodeWords(query);
+  const effectiveContent = candidate.parentChunk ? candidate.parentChunk.content : candidate.content;
+  const headingText = candidate.headingPath || candidate.sectionHeading || '';
+
+  // Normalized RRF signal relative to theoretical maximum RRF score at rank 1 in both branches (2 / (60 + 1) ~= 0.03278)
+  const rrfNorm = Math.min(1.0, candidate.rrfScore / (2 / (env.RRF_K_CONSTANT + 1)));
+  const vectorSignal = typeof candidate.vectorScore === 'number' ? Math.max(0, Math.min(1, candidate.vectorScore)) : rrfNorm;
+
+  if (queryWords.length === 0) {
+    return Number((vectorSignal * 0.6 + rrfNorm * 0.4).toFixed(4));
+  }
+
+  const docTokenSet = new Set(extractUnicodeWords(`${headingText} ${effectiveContent}`));
+  let exactMatches = 0;
+  for (const w of queryWords) {
+    if (docTokenSet.has(w)) {
+      exactMatches++;
+    }
+  }
+  const wordCoverage = exactMatches / queryWords.length;
+
+  // Weight semantic vector + RRF consensus higher than raw lexical overlap so paraphrases keep their rank
+  const blended = rrfNorm * 0.5 + vectorSignal * 0.3 + wordCoverage * 0.2;
+  return Number(Math.min(1.0, Math.max(0.01, blended)).toFixed(4));
+}
+
+// Filters candidates below RELEVANCE_SCORE_THRESHOLD when neither cosine similarity nor lexical match supports relevance
+function passesRelevanceGate(candidate: HybridSearchResult, rerankScore: number, usesExternalReranker: boolean): boolean {
+  const threshold = env.RELEVANCE_SCORE_THRESHOLD;
+  if (usesExternalReranker) {
+    return rerankScore >= threshold;
+  }
+
+  // If vector similarity is positive or lexical branch matched, enforce calibrated threshold
+  const hasLexicalMatch = typeof candidate.lexicalScore === 'number' && candidate.lexicalScore > 0;
+  const vectorOk = candidate.vectorScore === null || candidate.vectorScore >= threshold;
+  return hasLexicalMatch || (vectorOk && rerankScore >= threshold);
+}
+
+// Evaluates candidate chunks using Cohere Rerank v3.5 or RRF-preserving calibrated scorer with threshold gating
 // returns: Promise<RerankedCandidate[]>
 export async function rerankCandidates(
   query: string,
   candidates: HybridSearchResult[],
-  topK: number = env.RERANKER_TOP_K
+  topK: number = env.FINAL_EVIDENCE_K || env.RERANKER_TOP_K
 ): Promise<RerankedCandidate[]> {
   if (!candidates || candidates.length === 0) return [];
 
+  const dedupedCandidates = deduplicateByParentBeforeRerank(candidates);
+  const rerankPool = dedupedCandidates.slice(0, Math.max(topK, env.RERANKER_TOP_K));
+
   // Cohere Rerank API integration when COHERE_API_KEY is configured
-  if (env.COHERE_API_KEY) {
+  if (env.COHERE_API_KEY && env.COHERE_API_KEY.trim().length > 0) {
     try {
-      const documentsPayload = candidates.map((c) => {
-        return c.parentChunk ? c.parentChunk.content : c.content;
-      });
+      const documentsPayload = rerankPool.map((c) => (c.parentChunk ? c.parentChunk.content : c.content));
 
       const response = await fetch('https://api.cohere.com/v2/rerank', {
         method: 'POST',
@@ -119,15 +144,16 @@ export async function rerankCandidates(
       });
 
       if (response.ok) {
-        // cohereData is the JSON response Object from Cohere Rerank API
         const cohereData = (await response.json()) as {
           results: Array<{ index: number; relevance_score: number }>;
         };
 
         const rerankedList: RerankedCandidate[] = [];
-        for (let i = 0; i < cohereData.results.length; i++) {
-          const item = cohereData.results[i];
-          const candidate = candidates[item.index];
+        for (const item of cohereData.results) {
+          const candidate = rerankPool[item.index];
+          if (!candidate || !passesRelevanceGate(candidate, item.relevance_score, true)) {
+            continue;
+          }
           const effectiveContent = candidate.parentChunk ? candidate.parentChunk.content : candidate.content;
           const effectiveTokens = candidate.parentChunk ? candidate.parentChunk.tokenCount : candidate.tokenCount;
 
@@ -149,30 +175,29 @@ export async function rerankCandidates(
             chunkStrategy: candidate.chunkStrategy,
             rrfScore: candidate.rrfScore,
             rerankScore: item.relevance_score,
-            citationTag: `[Evidence ${i + 1} | Section: ${candidate.headingPath ?? 'General'}]`,
+            citationTag: `[Evidence ${rerankedList.length + 1} | Section: ${candidate.headingPath ?? 'General'}]`,
           });
         }
 
         return rerankedList;
       } else {
-        console.warn(`Cohere reranking returned non-ok status: ${response.status}. Using lexical overlap heuristic.`);
+        console.warn(`Cohere reranking returned non-ok status: ${response.status}. Falling back to calibrated RRF ordering.`);
       }
     } catch (error) {
-      console.warn('Cohere rerank failed, using lexical overlap heuristic reranking fallback:', (error as Error).message);
+      console.warn('Cohere rerank failed, falling back to calibrated RRF ordering:', (error as Error).message);
     }
   }
 
-  // Heuristic lexical alignment and bigram overlap reranker
+  // Fallback without external cross-encoder: preserve fused RRF consensus + whole-word boost
   const scoredList: RerankedCandidate[] = [];
-  for (let i = 0; i < candidates.length; i++) {
-    const c = candidates[i];
+  for (const c of rerankPool) {
+    const score = computeCalibratedRelevanceScore(query, c);
+    if (!passesRelevanceGate(c, score, false)) {
+      continue;
+    }
+
     const effectiveContent = c.parentChunk ? c.parentChunk.content : c.content;
     const effectiveTokens = c.parentChunk ? c.parentChunk.tokenCount : c.tokenCount;
-
-    // Cross-score calculated against both micro-chunk and macro-parent context
-    const microScore = calculateCrossScore(query, c.content, c.headingPath);
-    const macroScore = c.parentChunk ? calculateCrossScore(query, c.parentChunk.content, c.parentChunk.headingPath) : microScore;
-    const combinedScore = Math.max(microScore, macroScore * 0.95);
 
     scoredList.push({
       id: c.id,
@@ -191,12 +216,11 @@ export async function rerankCandidates(
       headingPath: c.headingPath,
       chunkStrategy: c.chunkStrategy,
       rrfScore: c.rrfScore,
-      rerankScore: Number(combinedScore.toFixed(4)),
+      rerankScore: score,
       citationTag: `[Evidence | Section: ${c.headingPath ?? 'General'}]`,
     });
   }
 
-  // Sort candidates descending by cross-encoder score, breaking ties with RRF score
   scoredList.sort((a, b) => {
     if (b.rerankScore !== a.rerankScore) {
       return b.rerankScore - a.rerankScore;
@@ -209,7 +233,6 @@ export async function rerankCandidates(
     topResults[idx].citationTag = `[Evidence ${idx + 1} | Section: ${topResults[idx].headingPath ?? 'General'}]`;
   }
 
-  // returns: Promise<RerankedCandidate[]>
   return topResults;
 }
 
@@ -225,7 +248,6 @@ export function compressAndAssembleContext(
   let deduplicatedParentCount = 0;
 
   for (const chunk of rerankedChunks) {
-    // If multiple child chunks point to the same parent macro chunk, preserve only the highest-scoring occurrence
     if (chunk.parentChunkId) {
       if (seenParentIds.has(chunk.parentChunkId)) {
         deduplicatedParentCount++;
@@ -234,7 +256,6 @@ export function compressAndAssembleContext(
       seenParentIds.add(chunk.parentChunkId);
     }
 
-    // Stop adding chunks if next chunk would exceed token budget
     if (totalTokens + chunk.tokenCount > maxTokens && evidenceChunks.length > 0) {
       break;
     }
@@ -243,16 +264,15 @@ export function compressAndAssembleContext(
     totalTokens += chunk.tokenCount;
   }
 
-  // Format distinct evidence blocks for LLM prompt assembly
   const contextBlocks = evidenceChunks.map((chunk, idx) => {
     const docName = chunk.documentTitle || chunk.documentFilename || `Document ${chunk.documentId}`;
-    const citation = `[Evidence ${idx + 1}: ${docName} | Section: ${chunk.headingPath ?? 'General'}]`;
+    const pageTag = chunk.pageNumber ? ` | Page ${chunk.pageNumber}` : '';
+    const citation = `[Evidence ${idx + 1}: ${docName} | Section: ${chunk.headingPath ?? 'General'}${pageTag}]`;
     return `${citation}\n${chunk.content}`;
   });
 
   const formattedContext = contextBlocks.join('\n\n---\n\n');
 
-  // returns: CompressedContext
   return {
     formattedContext,
     evidenceChunks,

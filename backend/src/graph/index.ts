@@ -25,6 +25,10 @@ export const AgentStateAnnotation = Annotation.Root({
     reducer: (_, update) => update,
     default: () => '',
   }),
+  rewrittenQuery: Annotation<string | undefined>({
+    reducer: (_, update) => update,
+    default: () => undefined,
+  }),
   tenantId: Annotation<string>({
     reducer: (_, update) => update,
     default: () => '',
@@ -60,6 +64,18 @@ export const AgentStateAnnotation = Annotation.Root({
   piiEntitiesDetected: Annotation<any[]>({
     reducer: (_, update) => update,
     default: () => [],
+  }),
+  retrievalAttempts: Annotation<number | undefined>({
+    reducer: (_, update) => update,
+    default: () => 0,
+  }),
+  generationAttempts: Annotation<number | undefined>({
+    reducer: (_, update) => update,
+    default: () => 0,
+  }),
+  correctiveFeedback: Annotation<string | undefined>({
+    reducer: (_, update) => update,
+    default: () => undefined,
   }),
   retrievedCandidates: Annotation<HybridSearchResult[]>({
     reducer: (_, update) => update,
@@ -97,14 +113,13 @@ export const AgentStateAnnotation = Annotation.Root({
     reducer: (_, update) => update,
     default: () => undefined,
   }),
-  executionMetrics: Annotation<Record<string, number | undefined>>({
+  executionMetrics: Annotation<Record<string, number | string | boolean | undefined>>({
     reducer: (current, update) => ({ ...current, ...update }),
     default: () => ({}),
   }),
 });
 
-// Conditional routing helper to skip retrieval for pure conversational queries or halt on security alerts
-// returns: string
+// Conditional routing after queryAnalysis: halt security violations, bypass retrieval for greetings, or search
 function routeAfterQueryAnalysis(state: typeof AgentStateAnnotation.State): string {
   if (state.isSecurityFlagged) {
     return 'securityHalt';
@@ -115,7 +130,44 @@ function routeAfterQueryAnalysis(state: typeof AgentStateAnnotation.State): stri
   return 'retrievalNode';
 }
 
-// Builds and compiles the stateful LangGraph orchestrator
+// Corrective retrieval edge: retries retrieval once with broadened query if 0 qualifying evidence returned on rewrite
+function routeAfterReranking(state: typeof AgentStateAnnotation.State): string {
+  const noEvidence = state.rerankedEvidence.length === 0;
+  const attempts = state.retrievalAttempts ?? 0;
+  const hasGreetingPrefixOrRewrite =
+    /^(?:hi+|hello+|hey+|good\s+(?:morning|afternoon|evening)|please|can\s+you|could\s+you)\b/i.test(
+      state.query || ''
+    );
+
+  if (
+    !state.isConversationalOnly &&
+    noEvidence &&
+    attempts === 1 &&
+    hasGreetingPrefixOrRewrite
+  ) {
+    return 'retrievalNode';
+  }
+  return 'generationNode';
+}
+
+// Corrective verification edge: regenerates once in non-streaming mode when grounding falls below 0.6
+function routeAfterVerification(state: typeof AgentStateAnnotation.State): string {
+  if (
+    !state.streamTokenCallback &&
+    !state.isConversationalOnly &&
+    !state.isSecurityFlagged &&
+    !state.abstentionFlag &&
+    state.rerankedEvidence.length > 0 &&
+    (state.groundingScore ?? 1.0) < 0.6 &&
+    (state.generationAttempts ?? 0) < 2 &&
+    state.correctiveFeedback
+  ) {
+    return 'generationNode';
+  }
+  return 'complete';
+}
+
+// Builds and compiles the stateful LangGraph orchestrator with bounded corrective self-check loops
 // returns: Compiled StateGraph
 export function buildKnowraAgent() {
   const workflow = new StateGraph(AgentStateAnnotation)
@@ -131,9 +183,15 @@ export function buildKnowraAgent() {
       retrievalNode: 'retrievalNode',
     })
     .addEdge('retrievalNode', 'rerankingNode')
-    .addEdge('rerankingNode', 'generationNode')
+    .addConditionalEdges('rerankingNode', routeAfterReranking, {
+      retrievalNode: 'retrievalNode',
+      generationNode: 'generationNode',
+    })
     .addEdge('generationNode', 'citationVerificationNode')
-    .addEdge('citationVerificationNode', END);
+    .addConditionalEdges('citationVerificationNode', routeAfterVerification, {
+      generationNode: 'generationNode',
+      complete: END,
+    });
 
   return workflow.compile();
 }
@@ -160,6 +218,7 @@ export async function executeKnowraQuery(
   const initialState = {
     messages: options.messages || [],
     query,
+    rewrittenQuery: query,
     tenantId,
     userId: options.userId,
     roleIds: options.roleIds,
@@ -169,6 +228,9 @@ export async function executeKnowraQuery(
     isSecurityFlagged: false,
     securityViolationReason: undefined,
     piiEntitiesDetected: [],
+    retrievalAttempts: 0,
+    generationAttempts: 0,
+    correctiveFeedback: undefined,
     retrievedCandidates: [],
     rerankedEvidence: [],
     assembledContext: '',
@@ -180,11 +242,9 @@ export async function executeKnowraQuery(
     executionMetrics: {},
   };
 
-  // finalState is the accumulated KnowraAgentState after graph traversal
   const finalState = (await knowraAgent.invoke(initialState)) as KnowraAgentState;
 
   finalState.executionMetrics.totalDurationMs = Date.now() - totalStartTime;
 
-  // returns: Promise<KnowraAgentState>
   return finalState;
 }

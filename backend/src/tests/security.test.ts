@@ -67,15 +67,15 @@ describe('Enterprise Security & Input Guardrails Suite', () => {
   });
 
   describe('PII Redaction & Privacy Engine', () => {
-    it('should redact sensitive emails, phone numbers, and payment cards', () => {
+    it('should redact sensitive emails, phone numbers, and Luhn-valid payment cards', () => {
       const sensitiveInput =
-        'Contact engineer John at john.doe@enterprise.com or call +1-555-839-2019. Card on file is 4111-2222-3333-4444.';
+        'Contact engineer John at john.doe@enterprise.com or call +1-555-839-2019. Card on file is 4532-0151-1283-0366.';
       const result = redactPii(sensitiveInput);
 
       expect(result.hasPii).toBe(true);
       expect(result.sanitizedText).not.toContain('john.doe@enterprise.com');
       expect(result.sanitizedText).not.toContain('+1-555-839-2019');
-      expect(result.sanitizedText).not.toContain('4111-2222-3333-4444');
+      expect(result.sanitizedText).not.toContain('4532-0151-1283-0366');
       expect(result.sanitizedText).toContain('[REDACTED_EMAIL]');
       expect(result.sanitizedText).toContain('[REDACTED_PHONE]');
       expect(result.sanitizedText).toContain('[REDACTED_CREDIT_CARD]');

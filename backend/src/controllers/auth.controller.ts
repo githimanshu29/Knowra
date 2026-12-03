@@ -1,13 +1,13 @@
 // Express http request response and next function types
 import { NextFunction, Request, Response } from 'express';
-// Drizzle query equality and boolean logic operators
-import { and, eq } from 'drizzle-orm';
+// Drizzle query equality and sql operators
+import { and, eq, sql } from 'drizzle-orm';
 // Database client instance for queries and transactions
 import { db } from '../db/index.js';
 // Drizzle table schemas
 import { roles, tenants, userRoles, users } from '../db/schema/index.js';
-// Security helpers for password hashing and jwt creation
-import { comparePassword, generateAccessToken, hashPassword } from '../utils/security.js';
+// Security helpers for password hashing, dummy timing comparison, and jwt creation
+import { comparePassword, DUMMY_BCRYPT_HASH, generateAccessToken, hashPassword } from '../utils/security.js';
 // Zod schemas for input validation
 import { loginSchema, registerTenantSchema } from '../schemas/auth.schema.js';
 
@@ -75,6 +75,7 @@ export async function registerTenant(req: Request, res: Response, next: NextFunc
         roles: ['ADMIN'],
         roleIds: [adminRole.id],
         isSuperAdmin: true,
+        tokenVersion: newUser.tokenVersion,
       });
 
       return {
@@ -108,6 +109,8 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
     });
 
     if (!tenant || !tenant.isActive) {
+      // Constant-time mitigation against tenant/user enumeration
+      await comparePassword(input.password, DUMMY_BCRYPT_HASH);
       res.status(401).json({
         error: 'Unauthorized',
         message: 'Invalid tenant, email, or password',
@@ -127,6 +130,8 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
     });
 
     if (!userWithRoles || !userWithRoles.isActive) {
+      // Constant-time mitigation against missing user enumeration
+      await comparePassword(input.password, DUMMY_BCRYPT_HASH);
       res.status(401).json({
         error: 'Unauthorized',
         message: 'Invalid tenant, email, or password',
@@ -157,6 +162,7 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
       roles: roleNames,
       roleIds: roleIds,
       isSuperAdmin,
+      tokenVersion: userWithRoles.tokenVersion,
     });
 
     res.status(200).json({
@@ -270,4 +276,19 @@ export function getCurrentUser(req: Request, res: Response): void {
   res.status(200).json({
     user: req.user,
   });
+}
+
+// Revokes all existing JWTs for authenticated user by bumping tokenVersion in database
+// returns: Promise<void>
+export async function logout(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    await db
+      .update(users)
+      .set({ tokenVersion: sql`${users.tokenVersion} + 1`, updatedAt: new Date() })
+      .where(and(eq(users.id, req.user!.userId), eq(users.tenantId, req.user!.tenantId)));
+
+    res.status(200).json({ success: true, message: 'Signed out and active sessions revoked' });
+  } catch (error) {
+    next(error);
+  }
 }

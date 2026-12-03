@@ -1,5 +1,5 @@
 // Drizzle ORM PostgreSQL table definitions and column data types
-import { boolean, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core';
+import { boolean, integer, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core';
 // Drizzle relations helper for type-safe navigation
 import { relations } from 'drizzle-orm';
 
@@ -26,6 +26,7 @@ export const users = pgTable(
     fullName: varchar('full_name', { length: 255 }).notNull(),
     isActive: boolean('is_active').default(true).notNull(),
     isSuperuser: boolean('is_superuser').default(false).notNull(),
+    tokenVersion: integer('token_version').default(1).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },

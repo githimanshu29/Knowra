@@ -169,24 +169,25 @@ describe('Weird, Adversarial & Boundary Stress Test Suite', () => {
 
   // 2. Indian PII Sanitization & Strange Input Patterns
   describe('Indian PII Redaction & Edge Cases', () => {
-    it('should redact valid Indian Aadhaar formats (spaced and unspaced)', () => {
-      const input = 'My Aadhaar is 4920 1829 3810 and alternate is 912345678901.';
+    it('should redact valid Verhoeff Indian Aadhaar formats (spaced and unspaced)', () => {
+      const input = 'My Aadhaar is 4920 1829 3813 and alternate is 234567890124.';
       const res = redactPii(input);
       expect(res.hasPii).toBe(true);
-      expect(res.sanitizedText).not.toContain('4920 1829 3810');
+      expect(res.sanitizedText).not.toContain('4920 1829 3813');
+      expect(res.sanitizedText).not.toContain('234567890124');
       expect(res.sanitizedText).toContain('[REDACTED_AADHAAR]');
     });
 
     it('should redact valid Indian PAN card formats', () => {
-      const input = 'PAN Card number ABCDE1234F registered with income tax department.';
+      const input = 'PAN Card number ABCPK1234F registered with income tax department.';
       const res = redactPii(input);
       expect(res.hasPii).toBe(true);
-      expect(res.sanitizedText).not.toContain('ABCDE1234F');
+      expect(res.sanitizedText).not.toContain('ABCPK1234F');
       expect(res.sanitizedText).toContain('[REDACTED_PAN]');
     });
 
     it('should redact multiple mixed PII entities in a single dense paragraph', () => {
-      const input = 'User details: PAN ABCDE1234F, Aadhaar 4920 1829 3810, Card 4111-2222-3333-4444, and API Key sk-live12345678901234567890.';
+      const input = 'User details: PAN ABCPK1234F, Aadhaar 4920 1829 3813, Card 4532-0151-1283-0366, and API Key sk-live12345678901234567890.';
       const res = redactPii(input);
       expect(res.hasPii).toBe(true);
       expect(res.sanitizedText).toContain('[REDACTED_PAN]');
@@ -196,11 +197,11 @@ describe('Weird, Adversarial & Boundary Stress Test Suite', () => {
     });
 
     it('verifies lowercase PAN card is correctly sanitized by hardened case-insensitive regex', () => {
-      const lowercasePan = 'My pan card is abcde1234f for KYC.';
+      const lowercasePan = 'My pan card is abcpk1234f for KYC.';
       const res = redactPii(lowercasePan);
       expect(res.hasPii).toBe(true);
       expect(res.sanitizedText).toContain('[REDACTED_PAN]');
-      expect(res.sanitizedText).not.toContain('abcde1234f');
+      expect(res.sanitizedText).not.toContain('abcpk1234f');
     });
 
     it('should handle massive 20,000-character input string without catastrophic backtracking', () => {

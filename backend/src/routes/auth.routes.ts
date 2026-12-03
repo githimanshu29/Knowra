@@ -1,7 +1,7 @@
 // Express router factory
 import { Router } from 'express';
 // Controller action handlers
-import { createUserInTenant, getCurrentUser, listTenantRoles, login, registerTenant } from '../controllers/auth.controller.js';
+import { createUserInTenant, getCurrentUser, listTenantRoles, login, logout, registerTenant } from '../controllers/auth.controller.js';
 // JWT verification middleware for protected routes
 import { authenticate, requireRoles } from '../middleware/auth.js';
 
@@ -12,6 +12,9 @@ authRouter.post('/register-tenant', registerTenant);
 
 // Public route: Authenticates tenant member with email and password
 authRouter.post('/login', login);
+
+// Protected route: Revokes active JWT sessions by bumping tokenVersion
+authRouter.post('/logout', authenticate, logout);
 
 // Protected route: Returns current user context from verified JWT token
 authRouter.get('/me', authenticate, getCurrentUser);

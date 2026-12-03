@@ -17,10 +17,35 @@ export interface IngestionQueuePayload {
 // Queue name constant
 export const INGESTION_QUEUE_NAME = 'knowra-ingestion-queue';
 
+const IN_MEMORY_MAX_CONCURRENCY = 3;
+
 let redisClient: Redis | null = null;
 let ingestionQueue: Queue<IngestionQueuePayload> | null = null;
 let ingestionWorker: Worker<IngestionQueuePayload, IngestionJobResult> | null = null;
 let isRedisAvailable = false;
+
+// Bounded in-memory concurrency queue when Redis is offline
+const inMemoryPending: Array<() => Promise<void>> = [];
+let inMemoryActiveCount = 0;
+
+function scheduleInMemoryJob(task: () => Promise<void>): void {
+  const runNext = (): void => {
+    while (inMemoryActiveCount < IN_MEMORY_MAX_CONCURRENCY && inMemoryPending.length > 0) {
+      const nextTask = inMemoryPending.shift();
+      if (!nextTask) break;
+      inMemoryActiveCount++;
+      nextTask()
+        .catch(() => {})
+        .finally(() => {
+          inMemoryActiveCount--;
+          runNext();
+        });
+    }
+  };
+
+  inMemoryPending.push(task);
+  runNext();
+}
 
 // Initializes or returns Redis connection instance
 // returns: Redis | null
@@ -32,30 +57,34 @@ export function getRedisConnection(): Redis | null {
       maxRetriesPerRequest: null,
       enableReadyCheck: false,
       lazyConnect: true,
+      connectTimeout: 2000,
       retryStrategy: (times) => {
         if (times > 3) {
-          // Cease retrying if Redis is not locally hosted
           return null;
         }
-        return Math.min(times * 500, 2000);
+        return Math.min(times * 400, 1500);
       },
     });
 
-    client.on('error', (err) => {
+    client.on('error', () => {
       isRedisAvailable = false;
-      // Soft warning without crashing process
-      if (err.message.includes('ECONNREFUSED')) {
-        // Redis not listening locally; graceful in-memory queue fallback active
-      }
+    });
+
+    client.on('ready', () => {
+      isRedisAvailable = true;
     });
 
     client.on('connect', () => {
       isRedisAvailable = true;
     });
 
+    client.on('close', () => {
+      isRedisAvailable = false;
+    });
+
     redisClient = client;
     return client;
-  } catch (err) {
+  } catch {
     isRedisAvailable = false;
     return null;
   }
@@ -83,12 +112,13 @@ export function getIngestionQueue(): Queue<IngestionQueuePayload> | null {
       },
     });
     return ingestionQueue;
-  } catch (err) {
+  } catch {
     return null;
   }
 }
 
 // Initializes distributed BullMQ background worker with concurrency ceiling
+// Single retry owner: throws to BullMQ when job fails so BullMQ handles exponential retries cleanly
 // returns: Worker<IngestionQueuePayload, IngestionJobResult> | null
 export function initIngestionWorker(concurrency = 3): Worker<IngestionQueuePayload, IngestionJobResult> | null {
   if (ingestionWorker) return ingestionWorker;
@@ -101,8 +131,12 @@ export function initIngestionWorker(concurrency = 3): Worker<IngestionQueuePaylo
       INGESTION_QUEUE_NAME,
       async (job: Job<IngestionQueuePayload>) => {
         const { jobId } = job.data;
-        const result = await processIngestionJob(jobId);
-        return result;
+        const maxAttempts = typeof job.opts.attempts === 'number' ? job.opts.attempts : 3;
+        return await processIngestionJob(jobId, {
+          managedByBullMQ: true,
+          attemptNumber: job.attemptsMade + 1,
+          maxAttempts,
+        });
       },
       {
         connection,
@@ -114,21 +148,71 @@ export function initIngestionWorker(concurrency = 3): Worker<IngestionQueuePaylo
       }
     );
 
-    ingestionWorker.on('completed', (job) => {
-      // Job completed successfully
-    });
-
     ingestionWorker.on('failed', (job, err) => {
-      console.warn(`Distributed job ${job?.id} failed attempt: ${err.message}`);
+      console.warn(`Distributed BullMQ job ${job?.id} attempt failed: ${err.message}`);
     });
 
     return ingestionWorker;
-  } catch (err) {
+  } catch {
     return null;
   }
 }
 
-// Enqueues an ingestion job to distributed queue or falls back to in-memory async execution
+// Actively probes Redis connectivity and starts BullMQ worker if Redis is reachable
+// returns: Promise<{ redisConnected: boolean; workerStarted: boolean }>
+export async function initQueueSystem(
+  concurrency = 3
+): Promise<{ redisConnected: boolean; workerStarted: boolean }> {
+  const client = getRedisConnection();
+  if (!client) {
+    return { redisConnected: false, workerStarted: false };
+  }
+
+  try {
+    if (client.status === 'wait') {
+      await client.connect();
+    }
+    const pong = await client.ping();
+    if (pong === 'PONG') {
+      isRedisAvailable = true;
+      getIngestionQueue();
+      const worker = initIngestionWorker(concurrency);
+      return { redisConnected: true, workerStarted: Boolean(worker) };
+    }
+  } catch {
+    isRedisAvailable = false;
+  }
+
+  return { redisConnected: false, workerStarted: false };
+}
+
+// Gracefully closes active BullMQ worker, queue, and Redis socket
+// returns: Promise<void>
+export async function closeQueueSystem(): Promise<void> {
+  if (ingestionWorker) {
+    await ingestionWorker.close().catch(() => {});
+    ingestionWorker = null;
+  }
+  if (ingestionQueue) {
+    await ingestionQueue.close().catch(() => {});
+    ingestionQueue = null;
+  }
+  if (redisClient) {
+    await redisClient.quit().catch(() => {
+      redisClient?.disconnect();
+    });
+    redisClient = null;
+    isRedisAvailable = false;
+  }
+}
+
+// Reports whether Redis & BullMQ worker are currently active
+// returns: boolean
+export function isDistributedWorkerActive(): boolean {
+  return Boolean(isRedisAvailable && ingestionWorker);
+}
+
+// Enqueues an ingestion job to distributed queue or executes via bounded in-memory semaphore
 // returns: Promise<{ enqueued: boolean; queueMode: 'distributed' | 'in-memory'; jobId: string }>
 export async function enqueueIngestionJob(
   jobId: string,
@@ -136,7 +220,8 @@ export async function enqueueIngestionJob(
 ): Promise<{ enqueued: boolean; queueMode: 'distributed' | 'in-memory'; jobId: string }> {
   const queue = getIngestionQueue();
 
-  if (queue && isRedisAvailable) {
+  // Only push to BullMQ when Redis is connected AND an active worker exists to consume it
+  if (queue && isRedisAvailable && ingestionWorker) {
     try {
       await queue.add('process-document', {
         jobId,
@@ -149,14 +234,17 @@ export async function enqueueIngestionJob(
         queueMode: 'distributed',
         jobId,
       };
-    } catch (err) {
-      // Fall through to in-memory fallback
+    } catch {
+      // Fall through to bounded in-memory worker pool
     }
   }
 
-  // Graceful in-memory fallback when Redis is absent
-  processIngestionJob(jobId).catch((err) => {
-    console.error(`In-memory ingestion job ${jobId} failed:`, err);
+  scheduleInMemoryJob(async () => {
+    try {
+      await processIngestionJob(jobId, { managedByBullMQ: false });
+    } catch (err) {
+      console.error(`In-memory ingestion job ${jobId} failed:`, (err as Error).message);
+    }
   });
 
   return {
@@ -180,8 +268,8 @@ export async function getQueueMetrics(): Promise<{
   if (!queue || !isRedisAvailable) {
     return {
       isRedisAvailable: false,
-      waiting: 0,
-      active: 0,
+      waiting: inMemoryPending.length,
+      active: inMemoryActiveCount,
       completed: 0,
       failed: 0,
     };
@@ -202,11 +290,11 @@ export async function getQueueMetrics(): Promise<{
       completed,
       failed,
     };
-  } catch (err) {
+  } catch {
     return {
       isRedisAvailable: false,
-      waiting: 0,
-      active: 0,
+      waiting: inMemoryPending.length,
+      active: inMemoryActiveCount,
       completed: 0,
       failed: 0,
     };

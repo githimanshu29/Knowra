@@ -1,66 +1,232 @@
 // Citation item interface and agent state type
 import { CitationItem, KnowraAgentState } from '../state.js';
 
-// Verifies whether numbers and key terms in a claim statement exist as exact tokens in candidate chunk
+const NUMBER_WORDS: Record<string, string> = {
+  zero: '0',
+  one: '1',
+  two: '2',
+  three: '3',
+  four: '4',
+  five: '5',
+  six: '6',
+  seven: '7',
+  eight: '8',
+  nine: '9',
+  ten: '10',
+  eleven: '11',
+  twelve: '12',
+  thirteen: '13',
+  fourteen: '14',
+  fifteen: '15',
+  sixteen: '16',
+  seventeen: '17',
+  eighteen: '18',
+  nineteen: '19',
+  twenty: '20',
+  thirty: '30',
+  forty: '40',
+  fifty: '50',
+  sixty: '60',
+  seventy: '70',
+  eighty: '80',
+  ninety: '90',
+  hundred: '100',
+};
+
+const STOPWORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'in', 'on', 'at', 'to', 'for', 'of', 'by', 'with',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
+  'this', 'that', 'these', 'those', 'their', 'our', 'your', 'its', 'they', 'them', 'who', 'which',
+  'per', 'upon', 'into', 'from', 'each', 'only', 'also', 'when', 'where', 'while', 'such', 'than',
+]);
+
+// High-risk absolute quantifiers or gratuitous benefits often injected by LLM hallucinations
+const EXTREME_QUANTIFIERS = new Set([
+  'unlimited', 'infinite', 'free', 'always', 'never', 'guaranteed', 'forever',
+  'every', 'everyone', 'everything', 'mandatory', 'compulsory', 'zero', 'complimentary',
+]);
+
+// Strips [Evidence ...] brackets safely when scoring factual claim words/numbers
+function stripEvidenceBrackets(text: string): string {
+  return text.replace(/\[Evidence[^\]]*\]/gi, '');
+}
+
+// Extracts ALL cited evidence 1-based indices from brackets like "[Evidence 1]" or "[Evidence 1, Evidence 2]"
+// returns: number[]
+export function extractEvidenceIndices(sentence: string): number[] {
+  const bracketRegex = /\[Evidence([^\]]*)\]/gi;
+  const indices = new Set<number>();
+  let bracketMatch: RegExpExecArray | null;
+
+  while ((bracketMatch = bracketRegex.exec(sentence)) !== null) {
+    // Discard optional "| Section: 4.2" metadata before scanning numeric citation IDs
+    const head = bracketMatch[1].split('|')[0];
+    const numMatches = head.match(/\d+/g) || [];
+    for (const rawNum of numMatches) {
+      const idx = parseInt(rawNum, 10);
+      if (!isNaN(idx) && idx > 0) {
+        indices.add(idx);
+      }
+    }
+  }
+
+  return Array.from(indices);
+}
+
+// Extracts normalized number strings handling commas ($1,500 -> 1500) and English cardinal words (three -> 3)
+// returns: Set<string>
+function extractNormalizedNumbers(text: string): Set<string> {
+  const result = new Set<string>();
+  const lower = text.toLowerCase();
+
+  // Numeric digits including optional comma separators and decimals/percentages
+  const numericMatches = lower.match(/\b\d+(?:,\d{3})*(?:\.\d+)?%?\b/g) || [];
+  for (const m of numericMatches) {
+    const normalized = m.replace(/,/g, '').trim();
+    result.add(normalized);
+    if (normalized.endsWith('%')) {
+      result.add(normalized.slice(0, -1));
+    }
+  }
+
+  // English cardinal number words ("three", "twenty", "zero")
+  const words = lower.match(/\b[a-z]+\b/g) || [];
+  for (const w of words) {
+    if (NUMBER_WORDS[w] !== undefined) {
+      result.add(NUMBER_WORDS[w]);
+    }
+  }
+
+  return result;
+}
+
+// Light morphological normalization for comparing claim nouns/verbs cleanly
+function stemWord(word: string): string {
+  if (word.length > 4 && word.endsWith('ies')) return `${word.slice(0, -3)}y`;
+  if (word.length > 4 && word.endsWith('ing')) return word.slice(0, -3);
+  if (word.length > 3 && word.endsWith('ed')) return word.slice(0, -2);
+  if (word.length > 3 && word.endsWith('s') && !word.endsWith('ss')) return word.slice(0, -1);
+  return word;
+}
+
+function extractSubstantiveTokens(text: string): string[] {
+  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  return words
+    .filter((w) => w.length >= 2 && !STOPWORDS.has(w) && NUMBER_WORDS[w] === undefined && !/^\d+$/.test(w))
+    .map(stemWord);
+}
+
+// Verifies whether numbers, extreme quantifiers, clauses, and core concepts in a claim are attested in chunkContent
 // returns: boolean
 export function verifyClaimGroundedness(claim: string, chunkContent: string): boolean {
   if (!claim || !chunkContent) return false;
-  const cleanChunk = (chunkContent || '').toLowerCase();
-  const cleanClaim = (claim || '').toLowerCase();
 
-  // Strip [evidence N] citation tags so citation indices are not treated as factual claims
-  const claimTextWithoutTags = cleanClaim.replace(/\[evidence\s+\d+[^\]]*\]/gi, '');
-  const numberRegex = /\b\d+(?:[.,]\d+)?%?\b/g;
-  const claimNumbers = (claimTextWithoutTags.match(numberRegex) || []).map((n) => n.trim());
+  const cleanClaim = claim.trim();
+  const cleanChunk = chunkContent.trim();
+  const claimWithoutTags = stripEvidenceBrackets(cleanClaim).trim();
+  if (!claimWithoutTags) return false;
 
-  // 1. Strict Numerical Verification: Token-level matching prevents '5' matching inside '15' or '50'
-  if (claimNumbers.length > 0) {
-    const chunkNumbers = new Set((cleanChunk.match(numberRegex) || []).map((n) => n.trim()));
-
+  // 1. Strict Normalized Numerical Entailment (supports digits + English cardinal words)
+  const claimNumbers = extractNormalizedNumbers(claimWithoutTags);
+  if (claimNumbers.size > 0) {
+    const chunkNumbers = extractNormalizedNumbers(cleanChunk);
     for (const num of claimNumbers) {
       if (!chunkNumbers.has(num)) {
-        // Numerical hallucination or mismatch detected
         return false;
       }
     }
   }
 
-  // 2. Lexical Token Alignment: Key content words in claim must exist in source chunk tokens
-  const claimWords = claimTextWithoutTags
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length > 3);
+  // Build normalized stem set & raw token set from evidence chunk
+  const rawChunkWords = new Set((cleanChunk.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []));
+  const stemmedChunkTokens = new Set(extractSubstantiveTokens(cleanChunk));
 
-  if (claimWords.length === 0) {
-    return true;
-  }
-
-  // Build word token set from chunk for exact word boundary verification
-  const chunkWordTokens = new Set(
-    cleanChunk
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .filter((w) => w.length > 2)
-  );
-
-  let matchingWordsCount = 0;
-  for (const word of claimWords) {
-    if (chunkWordTokens.has(word)) {
-      matchingWordsCount++;
+  // 2. Reject unattested extreme quantifiers/promises ("unlimited", "free", "always", etc.)
+  const rawClaimWords = claimWithoutTags.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  for (const rawWord of rawClaimWords) {
+    if (EXTREME_QUANTIFIERS.has(rawWord) && !rawChunkWords.has(rawWord) && !stemmedChunkTokens.has(stemWord(rawWord))) {
+      return false;
     }
   }
 
-  const lexicalOverlapRatio = matchingWordsCount / claimWords.length;
-  // Grounded if at least 35 percent of significant content words are attested in source chunk
-  return lexicalOverlapRatio >= 0.35;
+  // 3. Clause-level verification prevents tacking a fabricated clause onto a valid fact
+  const clauses = claimWithoutTags
+    .split(/(?:;\s+|,\s+(?:and|while|but|plus)\s+|\s+as\s+well\s+as\s+|\s+and\s+)/i)
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0);
+
+  if (clauses.length > 1) {
+    for (const clause of clauses) {
+      const clauseTokens = extractSubstantiveTokens(clause);
+      if (clauseTokens.length < 2) continue;
+      let clauseHits = 0;
+      for (const ct of clauseTokens) {
+        if (stemmedChunkTokens.has(ct) || rawChunkWords.has(ct)) {
+          clauseHits++;
+        }
+      }
+      if (clauseHits / clauseTokens.length < 0.45) {
+        return false;
+      }
+    }
+  }
+
+  // 4. Overall non-stopword semantic alignment threshold (>= 55%)
+  const claimTokens = extractSubstantiveTokens(claimWithoutTags);
+  if (claimTokens.length === 0) {
+    return claimNumbers.size > 0;
+  }
+
+  let matchedCount = 0;
+  for (const token of claimTokens) {
+    if (stemmedChunkTokens.has(token) || rawChunkWords.has(token)) {
+      matchedCount++;
+    }
+  }
+
+  return matchedCount / claimTokens.length >= 0.55;
 }
 
-// Node 5: Verifies claim groundedness against evidence chunks and computes grounding score
+// Splits generated prose and markdown bullets cleanly without merging separate lines without periods
+function splitResponseUnits(answer: string): string[] {
+  const lines = answer.split(/\r?\n+/);
+  const units: string[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed === '---') continue;
+    const cleanedLine = trimmed.replace(/^(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)/, '').trim();
+    if (!cleanedLine) continue;
+
+    const sentences = cleanedLine
+      .split(/(?<=[.?!])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    units.push(...sentences);
+  }
+
+  return units;
+}
+
+// Removes invalid/unverified [Evidence N] markers so answers never leave broken clickable chips
+function stripInvalidTagFromAnswer(text: string, invalidIndex: number): string {
+  return text
+    .replace(new RegExp(`\\[Evidence\\s+${invalidIndex}(?:\\s*\\|[^\\]]*)?\\]`, 'gi'), '')
+    .replace(new RegExp(`(,\\s*)?(?:Evidence\\s+)?${invalidIndex}\\b(?=[^\\]]*\\])`, 'gi'), '')
+    .replace(/\[Evidence\s*,\s*/gi, '[Evidence ')
+    .replace(/\[Evidence\s*\]/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;?!])/g, '$1')
+    .trim();
+}
+
+// Node 5: Verifies every cited & uncited factual claim against evidence chunks and computes grounding score
 // returns: Promise<Partial<KnowraAgentState>>
 export async function citationVerificationNode(state: KnowraAgentState): Promise<Partial<KnowraAgentState>> {
   const startTime = Date.now();
+  let workingAnswer = state.generatedAnswer || '';
+  const evidenceList = state.rerankedEvidence || [];
 
-  const answer = state.generatedAnswer || '';
   const abstentionKeywords = [
     'cannot find sufficient evidence',
     'insufficient evidence',
@@ -68,14 +234,72 @@ export async function citationVerificationNode(state: KnowraAgentState): Promise
     'does not contain sufficient information',
   ];
 
-  // Check if answer represents an abstention
-  let isAbstaining = state.abstentionFlag;
-  for (const phrase of abstentionKeywords) {
-    if (answer.toLowerCase().includes(phrase)) {
-      isAbstaining = true;
-      break;
+  // Evaluate cited sentences first so partial answers noting one gap while grounding another are preserved
+  const units = splitResponseUnits(workingAnswer);
+  const verifiedCitations: CitationItem[] = [];
+  const invalidTagIndices = new Set<number>();
+
+  let totalCitedClaims = 0;
+  let entailedClaimsCount = 0;
+  let uncitedFactualSentences = 0;
+
+  for (const unit of units) {
+    const referencedIndices = extractEvidenceIndices(unit);
+    const unitHasAbstention = abstentionKeywords.some((p) => unit.toLowerCase().includes(p));
+
+    if (referencedIndices.length > 0) {
+      totalCitedClaims += referencedIndices.length;
+
+      for (const indexNum of referencedIndices) {
+        const chunkIndex = indexNum - 1;
+        if (chunkIndex >= 0 && chunkIndex < evidenceList.length) {
+          const chunk = evidenceList[chunkIndex];
+          const isGrounded = verifyClaimGroundedness(unit, chunk.content);
+
+          if (isGrounded) {
+            entailedClaimsCount++;
+            const alreadyExists = verifiedCitations.some(
+              (c) => c.citationTag === `[Evidence ${indexNum}]` && c.documentId === chunk.documentId
+            );
+            if (!alreadyExists) {
+              verifiedCitations.push({
+                citationTag: `[Evidence ${indexNum}]`,
+                chunkId: chunk.id,
+                documentId: chunk.documentId,
+                documentTitle:
+                  chunk.documentTitle || chunk.documentFilename || chunk.sectionHeading || 'Knowledge Document',
+                pageNumber: chunk.pageNumber,
+                sectionHeading: chunk.sectionHeading,
+                headingPath: chunk.headingPath,
+                snippet: chunk.content.slice(0, 300).replace(/\n/g, ' '),
+                sourceSnippet: chunk.content,
+                claim: unit,
+                isEntailed: true,
+                relevanceScore: chunk.rerankScore,
+              });
+            }
+          } else {
+            invalidTagIndices.add(indexNum);
+          }
+        } else {
+          invalidTagIndices.add(indexNum);
+        }
+      }
+    } else if (!state.isConversationalOnly && evidenceList.length > 0 && !unitHasAbstention) {
+      // Substantive uncited declarative claim (ignores short intro headings ending with ':')
+      const substantiveTokens = extractSubstantiveTokens(unit);
+      if (!unit.endsWith(':') && substantiveTokens.length >= 4) {
+        uncitedFactualSentences++;
+      }
     }
   }
+
+  // Only treat overall answer as abstention when flagged or no verified citations exist alongside abstention wording
+  const answerContainsAbstention = abstentionKeywords.some((phrase) =>
+    workingAnswer.toLowerCase().includes(phrase)
+  );
+  const isAbstaining =
+    Boolean(state.abstentionFlag) || (answerContainsAbstention && verifiedCitations.length === 0);
 
   if (isAbstaining) {
     return {
@@ -89,87 +313,37 @@ export async function citationVerificationNode(state: KnowraAgentState): Promise
     };
   }
 
-  // Split response into individual sentences to evaluate claims
-  const sentences = answer
-    .split(/(?<=[.?!])\s+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-
-  const evidenceList = state.rerankedEvidence || [];
-  const verifiedCitations: CitationItem[] = [];
-  let totalCitedClaims = 0;
-  let entailedClaimsCount = 0;
-
-  for (const sentence of sentences) {
-    const citationRegex = /\[Evidence\s+(\d+)[^\]]*\]/gi;
-    let match: RegExpExecArray | null;
-    const referencedIndices = new Set<number>();
-
-    while ((match = citationRegex.exec(sentence)) !== null) {
-      const num = parseInt(match[1], 10);
-      if (!isNaN(num) && num > 0) {
-        referencedIndices.add(num);
-      }
-    }
-
-    if (referencedIndices.size > 0) {
-      totalCitedClaims += referencedIndices.size;
-
-      for (const indexNum of referencedIndices) {
-        const chunkIndex = indexNum - 1;
-
-        if (chunkIndex >= 0 && chunkIndex < evidenceList.length) {
-          const chunk = evidenceList[chunkIndex];
-          const isGrounded = verifyClaimGroundedness(sentence, chunk.content);
-
-          if (isGrounded) {
-            entailedClaimsCount++;
-            // Deduplicate citations by documentId and citationTag
-            const alreadyExists = verifiedCitations.some(
-              (c) => c.citationTag === `[Evidence ${indexNum}]` && c.documentId === chunk.documentId
-            );
-
-            if (!alreadyExists) {
-              verifiedCitations.push({
-                citationTag: `[Evidence ${indexNum}]`,
-                chunkId: chunk.id,
-                documentId: chunk.documentId,
-                documentTitle: chunk.documentTitle || chunk.documentFilename || chunk.sectionHeading || 'Knowledge Document',
-                pageNumber: chunk.pageNumber,
-                sectionHeading: chunk.sectionHeading,
-                headingPath: chunk.headingPath,
-                snippet: chunk.content.slice(0, 300).replace(/\n/g, ' '),
-                sourceSnippet: chunk.content,
-                claim: sentence,
-                isEntailed: true,
-                relevanceScore: chunk.rerankScore,
-              });
-            }
-          }
-        }
-      }
+  // Scrub invalid/ungrounded [Evidence X] tags from answer so UI never displays orphaned citations
+  for (const invalidIdx of invalidTagIndices) {
+    const stillValidElsewhere = verifiedCitations.some(
+      (c) => c.citationTag === `[Evidence ${invalidIdx}]`
+    );
+    if (!stillValidElsewhere) {
+      workingAnswer = stripInvalidTagFromAnswer(workingAnswer, invalidIdx);
     }
   }
 
-  // Calculate grounding score: ratio of grounded claims to total cited claims
+  // Penalize both invalid citations and uncited factual assertions
+  const totalEvaluatedClaims = totalCitedClaims + uncitedFactualSentences;
   let groundingScore = 1.0;
-  if (totalCitedClaims > 0) {
-    groundingScore = Number((entailedClaimsCount / totalCitedClaims).toFixed(2));
+  if (totalEvaluatedClaims > 0) {
+    groundingScore = Number((entailedClaimsCount / totalEvaluatedClaims).toFixed(2));
   } else if (!state.isConversationalOnly && evidenceList.length > 0) {
-    // Model answered without providing any in-line citations despite evidence presence
-    groundingScore = 0.5;
+    groundingScore = 0.0;
   }
 
-  const durationMs = Date.now() - startTime;
-
-  // returns: Partial<KnowraAgentState>
   return {
+    generatedAnswer: workingAnswer,
     abstentionFlag: isAbstaining,
     citations: verifiedCitations,
     groundingScore,
+    correctiveFeedback:
+      groundingScore < 0.6 && evidenceList.length > 0
+        ? 'Previous draft contained ungrounded or uncited claims. Answer strictly from <enterprise_evidence_untrusted> with valid [Evidence N] tags for every factual sentence, or abstain verbatim.'
+        : undefined,
     executionMetrics: {
       ...state.executionMetrics,
-      verificationDurationMs: durationMs,
+      verificationDurationMs: Date.now() - startTime,
     },
   };
 }

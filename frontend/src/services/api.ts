@@ -1,8 +1,12 @@
 // Axios HTTP client instance and configuration
 import axios from 'axios';
 
-// Base API URL pointing to Express 5 backend
-const API_BASE_URL = 'http://localhost:5000/api/v1';
+// Base API URL configured via Vite env or local Express backend fallback
+const API_ROOT = (
+  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL ||
+  'http://localhost:5000'
+).replace(/\/$/, '');
+const API_BASE_URL = `${API_ROOT}/api/v1`;
 
 // Axios instance with default headers
 export const apiClient = axios.create({
@@ -166,6 +170,10 @@ export const knowraApi = {
     };
     const res = await apiClient.post('/auth/register-tenant', payload);
     return res.data;
+  },
+
+  logout: async (): Promise<void> => {
+    await apiClient.post('/auth/logout').catch(() => {});
   },
 
   // 2. Documents

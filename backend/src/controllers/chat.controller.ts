@@ -4,8 +4,9 @@ import { NextFunction, Request, Response } from 'express';
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 // LangChain message types
 import { AIMessage, BaseMessage, HumanMessage } from '@langchain/core/messages';
-// Database client instance
+// Database client instance and environment config
 import { db } from '../db/index.js';
+import { env } from '../config/env.js';
 // Conversations and messages tables
 import { conversations, messages } from '../db/schema/index.js';
 // Zod chat validation schema
@@ -163,6 +164,11 @@ export async function chatQueryHandler(req: Request, res: Response): Promise<voi
             metadata: finalState.executionMetrics,
           },
         ]);
+
+        await db
+          .update(conversations)
+          .set({ updatedAt: new Date() })
+          .where(and(eq(conversations.id, effectiveConvId), eq(conversations.tenantId, tenantId)));
       }
 
       // Emit completion with execution metrics and conversation ID
@@ -176,8 +182,11 @@ export async function chatQueryHandler(req: Request, res: Response): Promise<voi
     } catch (err: unknown) {
       const detailedError = err instanceof Error ? err.message : String(err);
       console.error('Chat streaming execution internal error:', detailedError, err);
+      const hideInternal = env.NODE_ENV === 'production' || env.NODE_ENV === 'staging';
       sendSseEvent(res, 'error', {
-        error: detailedError || 'The knowledge intelligence streaming service encountered an unexpected error. Please try again.',
+        error: hideInternal
+          ? 'The knowledge streaming service encountered an unexpected error. Please try again.'
+          : detailedError || 'Unexpected error during streaming query.',
       });
       res.end();
       return;
@@ -222,6 +231,11 @@ export async function chatQueryHandler(req: Request, res: Response): Promise<voi
           metadata: finalState.executionMetrics,
         },
       ]);
+
+      await db
+        .update(conversations)
+        .set({ updatedAt: new Date() })
+        .where(and(eq(conversations.id, effectiveConvId), eq(conversations.tenantId, tenantId)));
     }
 
     res.status(200).json({
@@ -239,9 +253,12 @@ export async function chatQueryHandler(req: Request, res: Response): Promise<voi
   } catch (err: unknown) {
     const detailedError = err instanceof Error ? err.message : String(err);
     console.error('Chat query execution internal error:', detailedError, err);
+    const hideInternal = env.NODE_ENV === 'production' || env.NODE_ENV === 'staging';
     res.status(500).json({
       error: 'Query Execution Failed',
-      message: detailedError || 'The knowledge intelligence service encountered an unexpected error. Please try again.',
+      message: hideInternal
+        ? 'The knowledge service encountered an unexpected error. Please try again.'
+        : detailedError || 'The knowledge service encountered an unexpected error.',
     });
   }
 }
@@ -275,10 +292,16 @@ export async function listConversationsHandler(req: Request, res: Response, next
   try {
     const tenantId = req.user!.tenantId;
     const userId = req.user!.userId;
+    const rawLimit = Number(req.query.limit ?? 50);
+    const rawOffset = Number(req.query.offset ?? 0);
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
 
     const convList = await db.query.conversations.findMany({
       where: and(eq(conversations.tenantId, tenantId), eq(conversations.userId, userId)),
       orderBy: [desc(conversations.updatedAt)],
+      limit,
+      offset,
     });
 
     res.status(200).json({ conversations: convList });

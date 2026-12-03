@@ -5,6 +5,14 @@ import { hybridSearch } from '../../services/retrieval/hybridSearch.js';
 // Environment variables
 import { env } from '../../config/env.js';
 
+// Strips leading conversational filler phrases for cleaner retry retrieval when first pass yields zero hits
+function buildBroadenedRetryQuery(query: string): string {
+  const withoutGreeting = query
+    .replace(/^(?:hi+|hello+|hey+|good\s+(?:morning|afternoon|evening)|please|can\s+you|could\s+you|tell\s+me)\b[,:\s]*/gi, '')
+    .trim();
+  return withoutGreeting.length >= 3 ? withoutGreeting : query;
+}
+
 // Node 2: Retrieves candidate chunks across dense vector and sparse lexical branches
 // returns: Promise<Partial<KnowraAgentState>>
 export async function retrievalNode(state: KnowraAgentState): Promise<Partial<KnowraAgentState>> {
@@ -13,26 +21,28 @@ export async function retrievalNode(state: KnowraAgentState): Promise<Partial<Kn
   }
 
   const startTime = Date.now();
+  const attempt = (state.retrievalAttempts ?? 0) + 1;
+  const baseQuery = state.rewrittenQuery || state.query;
+  const searchQuery = attempt > 1 ? buildBroadenedRetryQuery(baseQuery) : baseQuery;
 
-  // candidates is an Array of HybridSearchResult objects returned by hybridSearch
   const candidates = await hybridSearch({
-    query: state.query,
+    query: searchQuery,
     tenantId: state.tenantId,
     userId: state.userId,
     roleIds: state.roleIds,
     isSuperAdmin: state.isSuperAdmin,
     documentId: state.documentId,
-    limit: env.VECTOR_CANDIDATE_K,
+    limit: attempt > 1 ? Math.max(env.VECTOR_CANDIDATE_K, 30) : env.VECTOR_CANDIDATE_K,
   });
 
   const durationMs = Date.now() - startTime;
 
-  // returns: Partial<KnowraAgentState>
   return {
     retrievedCandidates: candidates,
+    retrievalAttempts: attempt,
     executionMetrics: {
       ...state.executionMetrics,
-      retrievalDurationMs: durationMs,
+      retrievalDurationMs: (state.executionMetrics?.retrievalDurationMs || 0) + durationMs,
     },
   };
 }

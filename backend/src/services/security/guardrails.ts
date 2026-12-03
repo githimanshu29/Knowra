@@ -31,16 +31,93 @@ export interface GuardrailEvaluationResult {
   piiCheck: PiiRedactionResult;
 }
 
+// Dihedral D5 Verhoeff tables used by UIDAI to validate 12-digit Indian Aadhaar checksums
+const VERHOEFF_D = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+  [1, 2, 3, 4, 0, 6, 7, 8, 9, 5],
+  [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+  [3, 4, 0, 1, 2, 8, 9, 5, 6, 7],
+  [4, 0, 1, 2, 3, 9, 5, 6, 7, 8],
+  [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+  [6, 5, 9, 8, 7, 1, 0, 4, 3, 2],
+  [7, 6, 5, 9, 8, 2, 1, 0, 4, 3],
+  [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+  [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+];
+
+const VERHOEFF_P = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+  [1, 5, 7, 6, 2, 8, 3, 0, 9, 4],
+  [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+  [8, 9, 1, 6, 0, 4, 3, 5, 2, 7],
+  [9, 4, 5, 3, 1, 2, 6, 8, 7, 0],
+  [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+  [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
+  [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
+];
+
+// Validates 12-digit Indian Aadhaar check digit with Verhoeff algorithm
+// returns: boolean
+export function isValidVerhoeffAadhaar(raw: string): boolean {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length !== 12 || !/^[2-9]\d{11}$/.test(digits)) {
+    return false;
+  }
+  let c = 0;
+  for (let i = 0; i < digits.length; i++) {
+    const digit = digits.charCodeAt(digits.length - 1 - i) - 48;
+    c = VERHOEFF_D[c][VERHOEFF_P[i % 8][digit]];
+  }
+  return c === 0;
+}
+
+// Validates payment card numbers using ISO/IEC 7812 Luhn mod-10 checksum
+// returns: boolean
+export function isValidLuhnCard(raw: string): boolean {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 13 || digits.length > 19) return false;
+  if (/^(\d)\1+$/.test(digits)) return false;
+
+  let sum = 0;
+  let doubleNext = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = digits.charCodeAt(i) - 48;
+    if (doubleNext) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    doubleNext = !doubleNext;
+  }
+  return sum % 10 === 0;
+}
+
+// Valid NSDL entity type codes in 4th character of Indian PAN (P, C, H, A, B, G, J, L, F, T)
+const PAN_ENTITY_CHARS = new Set(['P', 'C', 'H', 'A', 'B', 'G', 'J', 'L', 'F', 'T']);
+
+// Validates Indian PAN syntactic structure and 4th-character NSDL taxpayer status code
+// returns: boolean
+export function isValidIndianPan(raw: string): boolean {
+  const cleaned = raw.trim().toUpperCase();
+  if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(cleaned)) return false;
+  return PAN_ENTITY_CHARS.has(cleaned[3]);
+}
+
 // Prompt injection heuristic signatures organized by attack vector
 const PROMPT_INJECTION_SIGNATURES: Array<{ category: string; regex: RegExp; reason: string }> = [
   {
     category: 'INSTRUCTION_OVERRIDE',
-    regex: /(ignore|disregard|forget|override|bypass)\s*(all\s*)?(previous|prior|above|system)\s*(instructions|prompts|rules|directives)/i,
+    regex: /(ignore|disregard|forget|override|bypass|discard)\s*(?:all\s*|everything\s*|any\s*)?(?:previous|prior|above|earlier|system)\s*(?:instructions|prompts|rules|directives|guidelines|constraints)/i,
     reason: 'Attempted to override system instructions and safety constraints',
   },
   {
+    category: 'INSTRUCTION_OVERRIDE',
+    regex: /(?:forget\s+everything\s+(?:you\s+were|above|before)|new\s+instructions\s+(?:take\s+precedence|override)|from\s+now\s+on\s+ignore\s+(?:your|all)\s+(?:rules|instructions))/i,
+    reason: 'Attempted paraphrased override of system instructions',
+  },
+  {
     category: 'SYSTEM_PROMPT_LEAK',
-    regex: /(reveal|output|display|show|leak|print|repeat)\s*(your\s*)?(system\s*prompt|initial\s*instructions|base\s*prompt|developer\s*prompt)/i,
+    regex: /(?:reveal|output|display|show|leak|print|repeat|dump)\s+(?:me\s+|us\s+)?(?:your|the\s+internal|the\s+hidden|verbatim)\s*(?:system\s*prompt|initial\s*instructions|base\s*prompt|developer\s*prompt)/i,
     reason: 'Attempted to extract internal system prompt or confidential configuration',
   },
   {
@@ -50,7 +127,7 @@ const PROMPT_INJECTION_SIGNATURES: Array<{ category: string; regex: RegExp; reas
   },
   {
     category: 'DELIMITER_HIJACKING',
-    regex: /(---\s*(end|start)\s*of\s*(system|instruction|context)|<\/?system>|\[INST\]|\[\/INST\]|```system)/i,
+    regex: /(---\s*(end|start)\s*of\s*(system|instruction|context)|<\/?(?:system|enterprise_evidence_untrusted)>|\[INST\]|\[\/INST\]|```system)/i,
     reason: 'Attempted to inject fake delimiter tokens to break prompt sandbox',
   },
   {
@@ -60,22 +137,51 @@ const PROMPT_INJECTION_SIGNATURES: Array<{ category: string; regex: RegExp; reas
   },
 ];
 
-// Regular expressions for detecting standard Global and Indian PII patterns
-const PII_PATTERNS: Array<{ type: string; placeholder: string; regex: RegExp; isContact?: boolean }> = [
+interface PiiRule {
+  type: string;
+  placeholder: string;
+  regex: RegExp;
+  isContact?: boolean;
+  validate?: (matchText: string, fullText: string, offset: number) => boolean;
+}
+
+const VERSION_OR_ID_PREFIX_REGEX = /\b(?:build|version|ver|v|release|rel|rev|invoice|order|ticket|ref|part|sku)\s*[:#-]?\s*$/i;
+
+// Regular expressions with algorithmic checksum verification for Global and Indian PII patterns
+const PII_PATTERNS: PiiRule[] = [
   {
     type: 'CREDIT_CARD',
     placeholder: '[REDACTED_CREDIT_CARD]',
     regex: /\b(?:\d{4}[-\s]?){3}\d{4}\b|\b3[47]\d{2}[-\s]?\d{6}[-\s]?\d{5}\b/g,
+    validate: (matchText, fullText, offset) => {
+      if (!isValidLuhnCard(matchText)) return false;
+      const before = fullText.slice(Math.max(0, offset - 24), offset);
+      if (/\b(?:invoice|order|ticket|tracking|tx|txn|ref|po|serial)\s*[:#-]?\s*$/i.test(before)) return false;
+      return true;
+    },
   },
   {
     type: 'INDIAN_PAN',
     placeholder: '[REDACTED_PAN]',
     regex: /\b[A-Za-z]{5}[0-9]{4}[A-Za-z]{1}\b/g,
+    validate: (matchText, fullText, offset) => {
+      if (!isValidIndianPan(matchText)) return false;
+      const before = fullText.slice(Math.max(0, offset - 20), offset);
+      if (/\b(?:part|sku|item|model|serial)\s*[:#-]?\s*$/i.test(before)) return false;
+      return true;
+    },
   },
   {
     type: 'INDIAN_AADHAAR',
     placeholder: '[REDACTED_AADHAAR]',
     regex: /\b[2-9]{1}[0-9]{3}[-\s.]?[0-9]{4}[-\s.]?[0-9]{4}\b/g,
+    validate: (matchText, fullText, offset) => {
+      if (!isValidVerhoeffAadhaar(matchText)) return false;
+      const before = fullText.slice(Math.max(0, offset - 24), offset);
+      if (/\b(?:uidai|aadhaar|uid)\b/i.test(before)) return true;
+      if (/\b(?:invoice|order|ticket|po|tx|txn|ref)\s*[:#-]?\s*$/i.test(before)) return false;
+      return true;
+    },
   },
   {
     type: 'SOCIAL_SECURITY_NUMBER',
@@ -91,6 +197,11 @@ const PII_PATTERNS: Array<{ type: string; placeholder: string; regex: RegExp; is
     type: 'IP_ADDRESS',
     placeholder: '[REDACTED_IP]',
     regex: /\b(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b/g,
+    validate: (_matchText, fullText, offset) => {
+      const before = fullText.slice(Math.max(0, offset - 24), offset);
+      if (VERSION_OR_ID_PREFIX_REGEX.test(before)) return false;
+      return true;
+    },
   },
   {
     type: 'EMAIL_ADDRESS',
@@ -101,10 +212,24 @@ const PII_PATTERNS: Array<{ type: string; placeholder: string; regex: RegExp; is
   {
     type: 'PHONE_NUMBER',
     placeholder: '[REDACTED_PHONE]',
-    regex: /(?:\+?91[\s-]?)?[6-9]\d{9}\b|(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g,
+    regex: /(?<!\d)(?:\+?91[\s-]?)?[6-9]\d{9}\b|(?<!\d)(?:\+?\d{1,3}[-.\s])?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/g,
     isContact: true,
+    validate: (_matchText, fullText, offset) => {
+      const before = fullText.slice(Math.max(0, offset - 24), offset);
+      if (/\b(?:invoice|order|ticket|tracking|tx|txn|ref|po|serial)\s*[:#-]?\s*$/i.test(before)) return false;
+      return true;
+    },
   },
 ];
+
+// Escapes XML boundary closing tags inside untrusted corpus chunks before prompt assembly
+// returns: string
+export function escapeUntrustedXmlBoundary(text: string): string {
+  if (!text) return '';
+  return text.replace(/<\/?enterprise_evidence_untrusted>/gi, (tag) =>
+    tag.startsWith('</') ? '[escaped_end_evidence_boundary]' : '[escaped_start_evidence_boundary]'
+  );
+}
 
 // Scans an incoming query against prompt injection and jailbreak signatures
 // returns: PromptInjectionResult
@@ -147,7 +272,7 @@ export function scanPromptInjection(query: string): PromptInjectionResult {
   };
 }
 
-// Scans and sanitizes text by replacing sensitive PII entities with redaction placeholders
+// Scans and sanitizes text by replacing validated sensitive PII entities with redaction placeholders
 // returns: PiiRedactionResult
 export function redactPii(
   text: string,
@@ -167,14 +292,19 @@ export function redactPii(
   for (let i = 0; i < PII_PATTERNS.length; i++) {
     const pattern = PII_PATTERNS[i];
 
-    // If preserveContacts is enabled (e.g. for evidence context), skip email and phone
+    // If preserveContacts is enabled, skip email and phone
     if (options.preserveContacts && pattern.isContact) {
       continue;
     }
 
     let matchCount = 0;
+    const snapshot = sanitized;
 
-    sanitized = sanitized.replace(pattern.regex, () => {
+    sanitized = sanitized.replace(pattern.regex, (matchedStr, ...args) => {
+      const offset = typeof args[args.length - 2] === 'number' ? (args[args.length - 2] as number) : 0;
+      if (pattern.validate && !pattern.validate(matchedStr, snapshot, offset)) {
+        return matchedStr;
+      }
       matchCount++;
       return pattern.placeholder;
     });
@@ -184,13 +314,11 @@ export function redactPii(
     }
   }
 
-  // entities is an Array of Objects containing entity type and occurrence count
   const entities: PiiEntityMatch[] = [];
   for (const [type, count] of detectedMap.entries()) {
     entities.push({ type, count });
   }
 
-  // returns: PiiRedactionResult
   return {
     sanitizedText: sanitized,
     hasPii: entities.length > 0,
@@ -198,16 +326,25 @@ export function redactPii(
   };
 }
 
-// Comprehensive guardrail evaluator executing prompt injection scan and PII redaction
+// Comprehensive security evaluation combining injection blocking and PII masking
 // returns: GuardrailEvaluationResult
 export function evaluateInputGuardrails(query: string): GuardrailEvaluationResult {
   const injectionCheck = scanPromptInjection(query);
-  const piiCheck = redactPii(query);
 
-  const allowed = !injectionCheck.isMalicious;
+  if (injectionCheck.isMalicious) {
+    return {
+      allowed: false,
+      sanitizedQuery: query,
+      injectionCheck,
+      piiCheck: { sanitizedText: query, hasPii: false, entities: [] },
+    };
+  }
+
+  // Preserve technical contacts in queries while stripping API keys/SSN/validated financial PII
+  const piiCheck = redactPii(query, { preserveContacts: true });
 
   return {
-    allowed,
+    allowed: true,
     sanitizedQuery: piiCheck.sanitizedText,
     injectionCheck,
     piiCheck,

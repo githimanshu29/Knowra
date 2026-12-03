@@ -28,6 +28,7 @@ export interface CitationItem {
 export interface KnowraAgentState {
   messages: BaseMessage[];
   query: string;
+  rewrittenQuery?: string;
   tenantId: string;
   userId?: string;
   roleIds?: string[];
@@ -37,6 +38,9 @@ export interface KnowraAgentState {
   isSecurityFlagged?: boolean;
   securityViolationReason?: string;
   piiEntitiesDetected?: PiiEntityMatch[];
+  retrievalAttempts?: number;
+  generationAttempts?: number;
+  correctiveFeedback?: string;
   retrievedCandidates: HybridSearchResult[];
   rerankedEvidence: RerankedCandidate[];
   assembledContext: string;
@@ -74,6 +78,7 @@ export function createInitialState(
   return {
     messages: options.messages || [],
     query,
+    rewrittenQuery: query,
     tenantId,
     userId: options.userId,
     roleIds: options.roleIds,
@@ -81,6 +86,8 @@ export function createInitialState(
     isConversationalOnly: false,
     isSecurityFlagged: false,
     piiEntitiesDetected: [],
+    retrievalAttempts: 0,
+    generationAttempts: 0,
     retrievedCandidates: [],
     rerankedEvidence: [],
     assembledContext: '',

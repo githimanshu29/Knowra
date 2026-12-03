@@ -31,7 +31,10 @@ export const documents = pgTable('documents', {
   errorMessage: text('error_message'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('idx_documents_tenant_hash').on(table.tenantId, table.contentHash),
+  index('idx_documents_tenant_status').on(table.tenantId, table.status),
+]);
 
 // 2. Document Versions Table
 export const documentVersions = pgTable('document_versions', {
@@ -60,7 +63,9 @@ export const documentPermissions = pgTable('document_permissions', {
     .references(() => users.id, { onDelete: 'cascade' }),
   permissionLevel: varchar('permission_level', { length: 50 }).default('read').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('idx_doc_perms_doc_id').on(table.documentId),
+]);
 
 // 4. Chunks Table with Vector and Full-Text Search Columns
 export const chunks = pgTable('chunks', {
@@ -88,6 +93,11 @@ export const chunks = pgTable('chunks', {
   searchVector: tsvector('search_vector'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
+  index('idx_chunks_tenant_id').on(table.tenantId),
+  index('idx_chunks_document_id').on(table.documentId),
+  index('idx_chunks_parent_chunk_id').on(table.parentChunkId),
+  index('idx_chunks_version_id').on(table.versionId),
+  index('idx_chunks_tenant_strategy').on(table.tenantId, table.chunkStrategy),
   index('idx_chunks_search_vector').using('gin', table.searchVector),
   index('idx_chunks_embedding_hnsw').using('hnsw', table.embedding.op('vector_cosine_ops')),
 ]);
@@ -108,7 +118,9 @@ export const ingestionJobs = pgTable('ingestion_jobs', {
   errorMessage: text('error_message'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('idx_ingestion_jobs_status_updated').on(table.status, table.updatedAt),
+]);
 
 // Drizzle Relations between tables for relational API joins
 export const documentsRelations = relations(documents, ({ one, many }) => ({

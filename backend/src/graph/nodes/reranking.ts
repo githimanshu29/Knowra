@@ -5,7 +5,7 @@ import { compressAndAssembleContext, rerankCandidates } from '../../services/ret
 // Environment variables
 import { env } from '../../config/env.js';
 
-// Node 3: Cross-encoder reranking, parent deduplication, and context compression
+// Node 3: Pre-rerank dedupe, calibrated cross-scoring/Cohere reranking, relevance gating, and context compression
 // returns: Promise<Partial<KnowraAgentState>>
 export async function rerankingNode(state: KnowraAgentState): Promise<Partial<KnowraAgentState>> {
   if (state.isConversationalOnly || state.retrievedCandidates.length === 0) {
@@ -16,16 +16,14 @@ export async function rerankingNode(state: KnowraAgentState): Promise<Partial<Kn
   }
 
   const startTime = Date.now();
+  const effectiveQuery = state.rewrittenQuery || state.query;
+  const evidenceLimit = Math.min(env.FINAL_EVIDENCE_K, env.RERANKER_TOP_K);
 
-  // reranked is an Array of RerankedCandidate objects
-  const reranked = await rerankCandidates(state.query, state.retrievedCandidates, env.RERANKER_TOP_K);
-
-  // compressed is a CompressedContext object containing formattedContext and evidenceChunks
+  const reranked = await rerankCandidates(effectiveQuery, state.retrievedCandidates, evidenceLimit);
   const compressed = compressAndAssembleContext(reranked, env.MAX_CONTEXT_TOKENS);
 
   const durationMs = Date.now() - startTime;
 
-  // returns: Partial<KnowraAgentState>
   return {
     rerankedEvidence: compressed.evidenceChunks,
     assembledContext: compressed.formattedContext,

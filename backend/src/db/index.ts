@@ -1,6 +1,7 @@
 // PostgreSQL native non-blocking connection pool handle karne ke liye
 import pg from 'pg';
 // PostgreSQL pool ko wrap karke type-safe Drizzle ORM client create karne ke liye
+import { sql } from 'drizzle-orm';
 import { drizzle, NodePgDatabase } from 'drizzle-orm/node-postgres';
 // Validated database connection URL lene ke liye
 import { env } from '../config/env.js';
@@ -25,7 +26,7 @@ export const pool = new Pool({
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,
-  ssl: requiresSsl ? { rejectUnauthorized: false } : undefined,
+  ssl: requiresSsl ? { rejectUnauthorized: !env.DB_SSL_ALLOW_SELF_SIGNED } : undefined,
 });
 
 // Pool error event listener
@@ -40,6 +41,26 @@ export const db = drizzle(pool, {
 });
 
 export type DbClient = NodePgDatabase<typeof schema>;
+
+// Executes database work inside a transaction pinned to PostgreSQL RLS session variable app.current_tenant_id
+// Uses NOBYPASSRLS role knowra_app_rls when available so owner/bypassrls connections cannot skip RLS policies
+// returns: Promise<T>
+export async function withTenantTransaction<T>(
+  tenantId: string,
+  callback: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>
+): Promise<T> {
+  return await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`);
+    try {
+      await tx.execute(sql`SAVEPOINT rls_role_sp`);
+      await tx.execute(sql`SET LOCAL ROLE knowra_app_rls`);
+      await tx.execute(sql`RELEASE SAVEPOINT rls_role_sp`);
+    } catch {
+      await tx.execute(sql`ROLLBACK TO SAVEPOINT rls_role_sp`).catch(() => {});
+    }
+    return await callback(tx);
+  });
+}
 
 // Checks PostgreSQL server connectivity and health
 // returns: Promise<boolean>

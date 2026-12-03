@@ -22,8 +22,9 @@ import { documentRouter } from './routes/document.routes.js';
 import chatRouter from './routes/chat.routes.js';
 // Centralized error handler middleware
 import { errorHandler } from './middleware/errorHandler.js';
-// Background stuck job recovery on startup
+// Background stuck job recovery on startup and distributed queue bootstrap
 import { recoverStuckIngestionJobs } from './services/ingestion/worker.js';
+import { closeQueueSystem, initQueueSystem } from './services/ingestion/queue.js';
 
 export const app = express();
 
@@ -106,22 +107,35 @@ export function startServer(): Server {
     console.log(`Server listening on port ${env.PORT} in ${env.NODE_ENV} mode`);
     console.log(`Health check ready at http://localhost:${env.PORT}/health`);
 
-    // Recover any ingestion jobs stuck in PROCESSING state from previous server runs
+    // Initialize distributed BullMQ queue + worker if Redis is reachable
+    try {
+      const queueStatus = await initQueueSystem(3);
+      if (queueStatus.redisConnected) {
+        console.log(`BullMQ distributed worker active: ${queueStatus.workerStarted}`);
+      } else {
+        console.log('Redis unreachable at startup; bounded in-memory ingestion fallback active.');
+      }
+    } catch (err) {
+      console.warn('Queue initialization warning:', (err as Error).message);
+    }
+
+    // Recover any stale ingestion jobs left interrupted across restarts
     try {
       const recoveredCount = await recoverStuckIngestionJobs();
       if (recoveredCount > 0) {
-        console.log(`Recovered ${recoveredCount} interrupted ingestion jobs.`);
+        console.log(`Recovered ${recoveredCount} stale ingestion jobs.`);
       }
     } catch (err) {
-      console.warn('Failed to recover interrupted ingestion jobs:', (err as Error).message);
+      console.warn('Failed to recover stale ingestion jobs:', (err as Error).message);
     }
   });
 
-  // Graceful shutdown handler for zero downtime
+  // Graceful shutdown handler closing HTTP server, BullMQ worker/Redis, and PostgreSQL pool
   const handleShutdown = async (signal: string): Promise<void> => {
     console.log(`Received ${signal}. Shutting down gracefully...`);
     server.close(async () => {
       console.log('HTTP server closed');
+      await closeQueueSystem();
       await closeDatabaseConnection();
       process.exit(0);
     });

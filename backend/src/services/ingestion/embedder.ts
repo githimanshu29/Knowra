@@ -7,32 +7,61 @@ import { env } from '../../config/env.js';
 interface EmbeddingConfig {
   client: OpenAI;
   model: string;
-  isGemini: boolean;
+  provider: 'gemini' | 'openai';
+  targetDimension: number;
 }
 
-// Client instance factory resolving Gemini or OpenAI embedding configuration
-// returns: EmbeddingConfig | null
-function getEmbeddingConfig(): EmbeddingConfig | null {
-  const useGemini = env.LLM_PROVIDER === 'gemini' || (!env.OPENAI_API_KEY && Boolean(env.GEMINI_API_KEY));
+export interface BatchEmbeddingOutput {
+  embeddings: number[][];
+  model: string;
+  dimension: number;
+  provider: 'gemini' | 'openai';
+}
 
-  // 1. Google Gemini embedding via OpenAI-compatible endpoint
-  if (useGemini && env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim().length > 0) {
+// Client instance factory resolving pinned embedding configuration (never silently mixes incompatible models)
+// returns: EmbeddingConfig | null
+export function getEmbeddingConfig(): EmbeddingConfig | null {
+  const hasGemini = Boolean(env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim().length > 0);
+  const hasOpenai = Boolean(
+    env.OPENAI_API_KEY &&
+      env.OPENAI_API_KEY.trim().length > 0 &&
+      !env.OPENAI_API_KEY.includes('YOUR_OPENAI_API_KEY')
+  );
+
+  const preferGemini =
+    env.EMBEDDING_PROVIDER === 'gemini' ||
+    (env.EMBEDDING_PROVIDER === 'auto' && (env.LLM_PROVIDER === 'gemini' || !hasOpenai));
+
+  if (preferGemini && hasGemini) {
     return {
       client: new OpenAI({
-        apiKey: env.GEMINI_API_KEY.trim(),
+        apiKey: env.GEMINI_API_KEY!.trim(),
         baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
       }),
       model: env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001',
-      isGemini: true,
+      provider: 'gemini',
+      targetDimension: env.EMBEDDING_DIMENSION,
     };
   }
 
-  // 2. OpenAI embedding provider
-  if (env.OPENAI_API_KEY && env.OPENAI_API_KEY.trim().length > 0 && !env.OPENAI_API_KEY.includes('YOUR_OPENAI_API_KEY')) {
+  if (hasOpenai) {
     return {
-      client: new OpenAI({ apiKey: env.OPENAI_API_KEY.trim() }),
+      client: new OpenAI({ apiKey: env.OPENAI_API_KEY!.trim() }),
       model: env.EMBEDDING_MODEL || 'text-embedding-3-small',
-      isGemini: false,
+      provider: 'openai',
+      targetDimension: env.EMBEDDING_DIMENSION,
+    };
+  }
+
+  if (hasGemini) {
+    return {
+      client: new OpenAI({
+        apiKey: env.GEMINI_API_KEY!.trim(),
+        baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
+      }),
+      model: env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001',
+      provider: 'gemini',
+      targetDimension: env.EMBEDDING_DIMENSION,
     };
   }
 
@@ -55,26 +84,25 @@ export function normalizeVector(vector: number[]): number[] {
     normalized[i] = vector[i] / magnitude;
   }
 
-  // normalized is an Array of Numbers with unit Euclidean length
   return normalized;
 }
 
 // Adapts vector dimension to target pgvector column dimension (1536) preserving unit cosine norm
+// Rejects mismatched smaller dimensions instead of zero-padding incompatible vector spaces
 // returns: number[]
 export function adaptVectorDimension(vector: number[], targetDim: number = 1536): number[] {
   if (vector.length === targetDim) {
     return normalizeVector(vector);
   }
 
-  if (vector.length < targetDim) {
-    const padded = new Array(targetDim).fill(0);
-    for (let i = 0; i < vector.length; i++) {
-      padded[i] = vector[i];
-    }
-    return normalizeVector(padded);
+  // Matryoshka models like gemini-embedding-001 (3072 dims) support leading-slice truncation + L2 renormalization
+  if (vector.length > targetDim) {
+    return normalizeVector(vector.slice(0, targetDim));
   }
 
-  return normalizeVector(vector.slice(0, targetDim));
+  throw new Error(
+    `Embedding vector dimension mismatch: received ${vector.length} dims, expected >= ${targetDim} dims for schema compatibility.`
+  );
 }
 
 // Test utility: Generates a deterministic normalized pseudo-embedding explicitly for offline unit tests
@@ -96,47 +124,59 @@ export function generateTestMockEmbedding(text: string, dimensions: number = 153
   return normalizeVector(vector);
 }
 
-// Invokes embedding request with resilient fallback between Gemini embedding models
-// returns: Promise<OpenAI.Embeddings.CreateEmbeddingResponse>
-async function requestEmbeddingWithFallback(
-  client: OpenAI,
-  primaryModel: string,
+// Retries transient rate-limit/network errors on the SINGLE pinned embedding model (no silent model mixing)
+async function requestPinnedEmbedding(
+  config: EmbeddingConfig,
   input: string | string[],
-  isGemini: boolean
+  maxAttempts: number = 3
 ): Promise<OpenAI.Embeddings.CreateEmbeddingResponse> {
-  const modelsToTry = isGemini
-    ? [primaryModel, 'text-embedding-004', 'gemini-embedding-001'].filter((m, i, arr) => arr.indexOf(m) === i)
-    : [primaryModel];
-
+  let attempt = 0;
   let lastError: unknown;
-  for (const m of modelsToTry) {
+
+  while (attempt < maxAttempts) {
+    attempt++;
     try {
-      return await client.embeddings.create({ model: m, input });
+      return await config.client.embeddings.create({
+        model: config.model,
+        input,
+        dimensions: config.targetDimension,
+      });
     } catch (err) {
+      const msg = (err as Error).message || '';
+      // If provider endpoint rejects optional `dimensions` parameter, retry once without `dimensions`
+      if (attempt === 1 && /dimensions/i.test(msg)) {
+        return await config.client.embeddings.create({
+          model: config.model,
+          input,
+        });
+      }
+
       lastError = err;
-      console.warn(`Embedding model ${m} failed: ${(err as Error).message}. Attempting fallback...`);
+      const isTransient = /429|rate|quota|timeout|502|503|504|ECONNRESET/i.test(msg);
+      if (!isTransient || attempt >= maxAttempts) {
+        break;
+      }
+
+      const backoffMs = Math.min(15000, attempt * 4000);
+      console.warn(`Transient embedding error on ${config.model} (attempt ${attempt}/${maxAttempts}): ${msg}. Retrying in ${backoffMs}ms...`);
+      await new Promise((res) => setTimeout(res, backoffMs));
     }
   }
+
   throw lastError;
 }
 
-// Generates a single vector embedding for a given text string
+// Generates a single vector embedding preserving newlines and structured table layout
 // returns: Promise<number[]> 1536-dimensional float vector
 export async function generateEmbedding(text: string): Promise<number[]> {
   const config = getEmbeddingConfig();
 
   if (!config) {
-    throw new Error('Vector embedding generation failed: Neither GEMINI_API_KEY nor OPENAI_API_KEY is configured in backend/.env');
+    throw new Error('Vector embedding generation failed: Neither GEMINI_API_KEY nor OPENAI_API_KEY is configured');
   }
 
   try {
-    const response = await requestEmbeddingWithFallback(
-      config.client,
-      config.model,
-      text.replace(/\n/g, ' '),
-      config.isGemini
-    );
-
+    const response = await requestPinnedEmbedding(config, text);
     const rawVector = response.data[0].embedding;
     return adaptVectorDimension(rawVector, 1536);
   } catch (error) {
@@ -144,70 +184,62 @@ export async function generateEmbedding(text: string): Promise<number[]> {
   }
 }
 
-// Generates vector embeddings in controlled batches to prevent token overflow and rate limits
-// returns: Promise<number[][]> Array of 1536-dimensional float vectors
-export async function batchGenerateEmbeddings(
+// Generates batch embeddings along with truthful resolved provider/model metadata
+// returns: Promise<BatchEmbeddingOutput>
+export async function batchGenerateEmbeddingsWithMetadata(
   texts: string[],
   batchSize: number = 32
-): Promise<number[][]> {
-  if (texts.length === 0) return [];
-
+): Promise<BatchEmbeddingOutput> {
   const config = getEmbeddingConfig();
 
   if (!config) {
-    throw new Error('Batch vector embedding generation failed: Neither GEMINI_API_KEY nor OPENAI_API_KEY is configured in backend/.env');
+    throw new Error('Batch vector embedding generation failed: Neither GEMINI_API_KEY nor OPENAI_API_KEY is configured');
+  }
+
+  if (texts.length === 0) {
+    return {
+      embeddings: [],
+      model: config.model,
+      dimension: 1536,
+      provider: config.provider,
+    };
   }
 
   const allEmbeddings: number[][] = [];
-  const effectiveBatchSize = config.isGemini ? Math.min(batchSize, 16) : batchSize;
+  const effectiveBatchSize = config.provider === 'gemini' ? Math.min(batchSize, 16) : batchSize;
 
-  // Process texts in sequential batches
   for (let i = 0; i < texts.length; i += effectiveBatchSize) {
-    const batchTexts = texts.slice(i, i + effectiveBatchSize).map((t) => t.replace(/\n/g, ' '));
+    const batchTexts = texts.slice(i, i + effectiveBatchSize);
+    const response = await requestPinnedEmbedding(config, batchTexts, 4);
 
-    let attempts = 0;
-    const maxBatchAttempts = 4;
-    let response: OpenAI.Embeddings.CreateEmbeddingResponse | null = null;
-
-    while (attempts < maxBatchAttempts) {
-      try {
-        attempts++;
-        response = await requestEmbeddingWithFallback(
-          config.client,
-          config.model,
-          batchTexts,
-          config.isGemini
-        );
-        break;
-      } catch (error) {
-        const errorMsg = (error as Error).message || '';
-        const isRateLimit = errorMsg.includes('429') || errorMsg.includes('quota') || errorMsg.includes('rate');
-        if (isRateLimit && attempts < maxBatchAttempts) {
-          const waitTime = attempts * 6000;
-          console.warn(`Gemini embedding rate limit hit (429). Backing off for ${waitTime}ms before retry...`);
-          await new Promise((res) => setTimeout(res, waitTime));
-        } else {
-          throw new Error(`Batch embedding request failed on slice ${i} to ${i + effectiveBatchSize}: ${errorMsg}`);
-        }
-      }
+    if (!response || !response.data) {
+      throw new Error(`Batch embedding returned empty response on slice ${i}..${i + effectiveBatchSize}`);
     }
 
-    if (!response) {
-      throw new Error(`Batch embedding request failed on slice ${i} to ${i + effectiveBatchSize}: response is null`);
-    }
-
-    // Sort results by index to preserve input order
-    const sortedItems = response.data.sort((a, b) => a.index - b.index);
+    const sortedItems = [...response.data].sort((a, b) => a.index - b.index);
     for (const item of sortedItems) {
       allEmbeddings.push(adaptVectorDimension(item.embedding, 1536));
     }
 
-    // Polite delay between Gemini batches to stay within free tier rate limit
-    if (config.isGemini && i + effectiveBatchSize < texts.length) {
-      await new Promise((res) => setTimeout(res, 800));
+    if (config.provider === 'gemini' && i + effectiveBatchSize < texts.length) {
+      await new Promise((res) => setTimeout(res, 600));
     }
   }
 
-  // allEmbeddings is an Array of Number Arrays with length matching texts.length
-  return allEmbeddings;
+  return {
+    embeddings: allEmbeddings,
+    model: config.model,
+    dimension: 1536,
+    provider: config.provider,
+  };
+}
+
+// Backward-compatible wrapper returning raw float vectors
+// returns: Promise<number[][]>
+export async function batchGenerateEmbeddings(
+  texts: string[],
+  batchSize: number = 32
+): Promise<number[][]> {
+  const result = await batchGenerateEmbeddingsWithMetadata(texts, batchSize);
+  return result.embeddings;
 }

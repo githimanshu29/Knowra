@@ -1,6 +1,7 @@
 // Comprehensive expanded stress and boundary test suite
 import { describe, it, expect, vi } from 'vitest';
 import OpenAI from 'openai';
+import { env } from '../config/env.js';
 import { scanPromptInjection, redactPii } from '../services/security/guardrails.js';
 import { estimateTokenCount } from '../services/ingestion/chunker.js';
 import { enqueueIngestionJob, getQueueMetrics } from '../services/ingestion/queue.js';
@@ -11,14 +12,15 @@ describe('Expanded High-Volume Stress Test Suite (Cross-Provider, Queue Scaling 
 
   // Suite 1: Cross-Provider Outage Redundancy & Model Ladder
   describe('Cross-Provider Outage Redundancy & Model Cascade', () => {
-    it('verifies provider tiers prioritize primary Gemini and exclude retired gemini-1.5-flash', () => {
+    it('verifies provider tiers prioritize configured Gemini model and exclude retired gemini-1.5 / 2.0 models', () => {
       const tiers = getLlmProviderTiers();
       expect(tiers.length).toBeGreaterThan(0);
       const tierModels = tiers.map((t) => t.model);
-      // Ensure retired model is never present
       expect(tierModels).not.toContain('gemini-1.5-flash');
-      // Ensure modern 2.0 series is present
-      expect(tierModels).toContain('gemini-2.0-flash-lite');
+      expect(tierModels).not.toContain('gemini-2.0-flash');
+      expect(tierModels).not.toContain('gemini-2.0-flash-lite');
+      expect(tierModels).toContain(env.GEMINI_MODEL);
+      expect(tierModels).toContain(env.GEMINI_FALLBACK_MODEL);
     });
 
     it('should fall back to secondary tier when primary LLM stream throws service outage 503', async () => {
@@ -240,33 +242,33 @@ describe('Expanded High-Volume Stress Test Suite (Cross-Provider, Queue Scaling 
 
   // Suite 4: Exhaustive Indian and Global PII Redaction Matrix (40+ variations)
   describe('Indian and Global PII Redaction Exhaustive Matrix', () => {
-    // 8 Indian Aadhaar number variations
+    // 8 Verhoeff-valid synthetic Indian Aadhaar number variations
     const aadhaarVariations = [
-      { text: 'My Aadhaar is 2345 6789 0123 for verification', raw: '2345 6789 0123' },
-      { text: 'Card number: 987654321098 submitted', raw: '987654321098' },
-      { text: 'Aadhaar id 3456-7890-1234 on record', raw: '3456-7890-1234' },
-      { text: 'Aadhaar id 5678.9012.3456 on record', raw: '5678.9012.3456' },
+      { text: 'My Aadhaar is 2345 6789 0124 for verification', raw: '2345 6789 0124' },
+      { text: 'Card number: 987654321096 submitted', raw: '987654321096' },
+      { text: 'Aadhaar id 3456-7890-1238 on record', raw: '3456-7890-1238' },
+      { text: 'Aadhaar id 5678.9012.3458 on record', raw: '5678.9012.3458' },
       { text: 'Employee uid: 4444 5555 6666 confirmed', raw: '4444 5555 6666' },
-      { text: 'Govt id 7777 8888 9999 registered', raw: '7777 8888 9999' },
+      { text: 'Govt id 7777 8888 9996 registered', raw: '7777 8888 9996' },
       { text: 'Aadhaar doc 8888-1111-2222 uploaded', raw: '8888-1111-2222' },
-      { text: 'UIDAI ref 9999 0000 1111 present', raw: '9999 0000 1111' },
+      { text: 'UIDAI ref 9999 0000 1119 present', raw: '9999 0000 1119' },
     ];
 
-    it.each(aadhaarVariations)('should redact valid Aadhaar: %s', ({ text, raw }) => {
+    it.each(aadhaarVariations)('should redact valid Verhoeff Aadhaar: %s', ({ text, raw }) => {
       const res = redactPii(text);
       expect(res.hasPii).toBe(true);
       expect(res.sanitizedText).not.toContain(raw);
       expect(res.sanitizedText).toContain('[REDACTED_AADHAAR]');
     });
 
-    // 8 Indian PAN card variations (uppercase, lowercase, mixed case)
+    // 8 NSDL-valid Indian PAN card variations (4th char in [PCAFHTBLJG], across cases)
     const panVariations = [
-      { text: 'PAN is ABCDE1234F for tax audit', raw: 'ABCDE1234F' },
-      { text: 'PAN is abcde1234f for tax audit', raw: 'abcde1234f' },
+      { text: 'PAN is ABCPK1234F for tax audit', raw: 'ABCPK1234F' },
+      { text: 'PAN is abcpk1234f for tax audit', raw: 'abcpk1234f' },
       { text: 'Tax id: BKRPK9876Q submitted', raw: 'BKRPK9876Q' },
       { text: 'Tax id: bkrpk9876q submitted', raw: 'bkrpk9876q' },
-      { text: 'Card PAN: ZYXWV5432A in file', raw: 'ZYXWV5432A' },
-      { text: 'Card PAN: zyxwv5432a in file', raw: 'zyxwv5432a' },
+      { text: 'Card PAN: ZYXCW5432A in file', raw: 'ZYXCW5432A' },
+      { text: 'Card PAN: zyxcw5432a in file', raw: 'zyxcw5432a' },
       { text: 'PAN ref: MNOPQ1111Z registered', raw: 'MNOPQ1111Z' },
       { text: 'PAN ref: mnopq1111z registered', raw: 'mnopq1111z' },
     ];
@@ -295,10 +297,10 @@ describe('Expanded High-Volume Stress Test Suite (Cross-Provider, Queue Scaling 
       expect(res.sanitizedText).toContain('[REDACTED_API_KEY]');
     });
 
-    // 6 Credit card format variations
+    // Luhn-valid payment card format variations
     const cardVariations = [
-      '4111 2222 3333 4444',
-      '4111-2222-3333-4444',
+      '4532 0151 1283 0366',
+      '4532-0151-1283-0366',
       '5500 0000 0000 0004',
       '3782 822463 10005',
     ];

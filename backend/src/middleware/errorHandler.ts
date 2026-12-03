@@ -8,7 +8,6 @@ import { ZodError } from 'zod';
 
 // TypeScript Concept: ErrorRequestHandler
 // In express an error handler must have exactly 4 arguments (err, req, res, next)
-// Typescript checks function arity so missing next would make express treat it as normal middleware
 export const errorHandler: ErrorRequestHandler = (
   err: any,
   req: Request,
@@ -30,14 +29,21 @@ export const errorHandler: ErrorRequestHandler = (
   }
 
   const statusCode = err.statusCode || err.status || 500;
-  const message = err.message || 'Internal Server Error';
+  const hideInternalDetails =
+    (env.NODE_ENV === 'production' || env.NODE_ENV === 'staging') && statusCode >= 500;
+  const rawMessage = err.message || 'Internal Server Error';
+  const publicMessage = hideInternalDetails ? 'Internal Server Error' : rawMessage;
 
-  console.error('Unhandled Application Error:', err);
+  console.error('Unhandled Application Error:', {
+    statusCode,
+    name: err?.name,
+    message: rawMessage,
+  });
 
-  // returns: json object response with error message and optional debug details
+  // returns: json object response without exposing internal stack traces or DB internals in prod/staging
   res.status(statusCode).json({
-    error: err.name || 'Error',
-    message,
+    error: hideInternalDetails ? 'InternalServerError' : err.name || 'Error',
+    message: publicMessage,
     ...(env.NODE_ENV === 'development' && { stack: err.stack }),
   });
 };

@@ -8,8 +8,11 @@ import { env } from '../config/env.js';
 // Salt rounds constant for bcrypt computational cost
 const SALT_ROUNDS = 10;
 
+// Constant dummy hash used to prevent user enumeration timing attacks on missing email/tenant
+export const DUMMY_BCRYPT_HASH = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8u1S2j6s4o2C0Q2Q9U5H1s7Q6iO0K6';
+
 // TypeScript Concept: Interface
-// Encapsulates user identity, tenant boundary, and RBAC permissions in JWT
+// Encapsulates user identity, tenant boundary, RBAC permissions, and revocation tokenVersion in JWT
 export interface AuthTokenPayload {
   userId: string;
   tenantId: string;
@@ -17,6 +20,7 @@ export interface AuthTokenPayload {
   roles: string[];
   roleIds: string[];
   isSuperAdmin?: boolean;
+  tokenVersion?: number;
 }
 
 // Hashes plain password using bcrypt salt
