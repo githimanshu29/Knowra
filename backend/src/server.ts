@@ -34,10 +34,16 @@ app.set('trust proxy', 1);
 // Security HTTP headers
 app.use(helmet());
 
-// Origin-restricted CORS configuration (strips trailing slashes from PaaS dashboard URLs)
-const allowedOrigins = env.CORS_ORIGIN.split(',')
-  .map((origin) => origin.trim().replace(/\/+$/, ''))
-  .filter(Boolean);
+// Origin-restricted CORS configuration (combines CORS_ORIGIN and optional CLIENT_URL; strips trailing slashes)
+const rawOrigins = [env.CORS_ORIGIN, env.CLIENT_URL || ''].join(',');
+const allowedOrigins = Array.from(
+  new Set(
+    rawOrigins
+      .split(',')
+      .map((origin) => origin.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  )
+);
 app.use(
   cors({
     origin: (origin, callback) => {

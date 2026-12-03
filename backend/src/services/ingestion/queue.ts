@@ -47,9 +47,17 @@ function scheduleInMemoryJob(task: () => Promise<void>): void {
   runNext();
 }
 
+function shouldSkipLocalRedisInProd(): boolean {
+  return (
+    env.NODE_ENV === 'production' &&
+    (env.REDIS_URL.includes('localhost') || env.REDIS_URL.includes('127.0.0.1'))
+  );
+}
+
 // Initializes or returns Redis connection instance
 // returns: Redis | null
 export function getRedisConnection(): Redis | null {
+  if (shouldSkipLocalRedisInProd()) return null;
   if (redisClient) return redisClient;
 
   try {
@@ -57,7 +65,8 @@ export function getRedisConnection(): Redis | null {
       maxRetriesPerRequest: null,
       enableReadyCheck: false,
       lazyConnect: true,
-      connectTimeout: 2000,
+      connectTimeout: 3000,
+      tls: env.REDIS_URL.startsWith('rediss://') ? {} : undefined,
       retryStrategy: (times) => {
         if (times > 3) {
           return null;
@@ -181,6 +190,8 @@ export async function initQueueSystem(
     }
   } catch {
     isRedisAvailable = false;
+    client.disconnect();
+    redisClient = null;
   }
 
   return { redisConnected: false, workerStarted: false };

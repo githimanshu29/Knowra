@@ -28,6 +28,7 @@ export const envSchema = z
     NODE_ENV: z.enum(['development', 'staging', 'production', 'test']).default('development'),
     LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
     CORS_ORIGIN: z.string().default('http://localhost:3000,http://localhost:5173'),
+    CLIENT_URL: z.string().optional(),
 
     // PostgreSQL Database Connection (required in every environment; no insecure fallback)
     DATABASE_URL: z.string().url('DATABASE_URL must be a valid PostgreSQL connection URL'),
