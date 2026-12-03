@@ -51,6 +51,7 @@ export interface UserProfile {
 
 // Shape of citation evidence item
 export interface CitationItem {
+  citationTag?: string;
   chunkId: string;
   documentId: string;
   documentTitle: string;
@@ -70,6 +71,7 @@ export interface ChatQueryResponse {
   groundingScore: number;
   groundingWarning?: string | null;
   isGrounded?: boolean;
+  isSecurityFlagged?: boolean;
   latencies?: Record<string, number>;
 }
 
@@ -249,7 +251,14 @@ export const knowraApi = {
     conversationId: string | undefined,
     callbacks: {
       onToken: (token: string) => void;
-      onCitations: (citations: CitationItem[], groundingScore: number, isGrounded?: boolean, warning?: string | null) => void;
+      onCitations: (
+        citations: CitationItem[],
+        groundingScore: number,
+        isGrounded?: boolean,
+        warning?: string | null,
+        verifiedAnswer?: string,
+        isSecurityFlagged?: boolean
+      ) => void;
       onDone: (convId: string) => void;
       onError: (err: string) => void;
     },
@@ -316,7 +325,9 @@ export const knowraApi = {
               parsed.citations || [],
               parsed.groundingScore ?? 1.0,
               parsed.isGrounded,
-              parsed.groundingWarning
+              parsed.groundingWarning,
+              parsed.verifiedAnswer,
+              parsed.isSecurityFlagged
             );
           } catch (e) {
             console.error('Citations parsing error:', e);

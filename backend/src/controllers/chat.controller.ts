@@ -100,6 +100,8 @@ export async function chatQueryHandler(req: Request, res: Response): Promise<voi
         message: 'Analyzing user query and intent...',
       });
 
+      let streamedTokenCount = 0;
+
       // Execute full LangGraph orchestrator with real-time token streaming callback
       const finalState = await executeKnowraQuery(query, tenantId, {
         userId,
@@ -108,7 +110,8 @@ export async function chatQueryHandler(req: Request, res: Response): Promise<voi
         documentId: documentId || undefined,
         messages: conversationHistory,
         streamTokenCallback: (token: string) => {
-          if (!clientDisconnected) {
+          if (!clientDisconnected && token.length > 0) {
+            streamedTokenCount++;
             sendSseEvent(res, 'token', { text: token, token });
           }
         },
@@ -116,21 +119,36 @@ export async function chatQueryHandler(req: Request, res: Response): Promise<voi
 
       if (clientDisconnected) return;
 
+      // Guarantee early-exit paths (e.g. security halt or empty-token fallback) still deliver answer text via SSE
+      if (streamedTokenCount === 0 && finalState.generatedAnswer) {
+        sendSseEvent(res, 'token', {
+          text: finalState.generatedAnswer,
+          token: finalState.generatedAnswer,
+        });
+      }
+
       // Emit retrieval and reranking completion status
       sendSseEvent(res, 'status', {
         step: 'retrieval_complete',
         message: `Retrieved ${finalState.retrievedCandidates.length} candidate chunks, selected ${finalState.rerankedEvidence.length} evidence sources.`,
       });
 
-      // Emit verified citations and grounding evaluation metadata with warning flag if ungrounded
-      const isGrounded = (finalState.groundingScore ?? 1.0) >= 0.6;
+      // Emit verified citations, reconciled answer text, and grounding evaluation metadata
+      const securityFlagged = Boolean(finalState.isSecurityFlagged);
+      const effectiveScore = securityFlagged ? 0.0 : (finalState.groundingScore ?? 1.0);
+      const isGrounded = !securityFlagged && effectiveScore >= 0.6;
       sendSseEvent(res, 'citations', {
         citations: finalState.citations,
-        groundingScore: finalState.groundingScore,
+        verifiedAnswer: finalState.generatedAnswer,
+        groundingScore: effectiveScore,
         isGrounded,
-        groundingWarning: isGrounded ? null : 'Generated claims could not be fully substantiated by source documents',
+        groundingWarning: securityFlagged
+          ? `Blocked by security guardrails: ${finalState.securityViolationReason || 'Policy violation'}`
+          : isGrounded
+            ? null
+            : 'Generated claims could not be fully substantiated by source documents',
         abstentionFlag: finalState.abstentionFlag,
-        isSecurityFlagged: finalState.isSecurityFlagged || false,
+        isSecurityFlagged: securityFlagged,
         securityViolationReason: finalState.securityViolationReason,
         piiEntitiesDetected: finalState.piiEntitiesDetected || [],
       });

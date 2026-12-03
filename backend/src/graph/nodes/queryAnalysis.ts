@@ -79,11 +79,16 @@ export async function queryAnalysisNode(state: KnowraAgentState): Promise<Partia
   // If prompt injection or jailbreak payload detected, halt execution immediately
   if (!guardrailResult.allowed) {
     const violationReason = guardrailResult.injectionCheck.reason || 'Prompt injection attack detected';
+    const blockedMessage = `Security Alert: Your query has been flagged by enterprise input guardrails (${violationReason}). Request blocked.`;
+    if (state.streamTokenCallback) {
+      state.streamTokenCallback(blockedMessage);
+    }
     return {
       isSecurityFlagged: true,
       securityViolationReason: violationReason,
       abstentionFlag: true,
-      generatedAnswer: `Security Alert: Your query has been flagged by enterprise input guardrails (${violationReason}). Request blocked.`,
+      groundingScore: 0.0,
+      generatedAnswer: blockedMessage,
       citations: [],
     };
   }

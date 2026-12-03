@@ -35,10 +35,31 @@ const NUMBER_WORDS: Record<string, string> = {
 
 const STOPWORDS = new Set([
   'a', 'an', 'the', 'and', 'or', 'but', 'if', 'in', 'on', 'at', 'to', 'for', 'of', 'by', 'with',
-  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did', 'not',
   'this', 'that', 'these', 'those', 'their', 'our', 'your', 'its', 'they', 'them', 'who', 'which',
-  'per', 'upon', 'into', 'from', 'each', 'only', 'also', 'when', 'where', 'while', 'such', 'than',
+  'he', 'him', 'his', 'she', 'her', 'it', 'per', 'upon', 'into', 'from', 'each', 'only', 'also',
+  'when', 'where', 'while', 'such', 'than', 'off', 'out', 'again', 'both',
 ]);
+
+// Canonical unit and ordinal expansions so paraphrases match shorthand table/telemetry labels
+const TOKEN_ABBREVIATIONS: Record<string, string> = {
+  '1st': 'first',
+  '2nd': 'second',
+  '3rd': 'third',
+  inn: 'inning',
+  innings: 'inning',
+  deg: 'degree',
+  degrees: 'degree',
+  kph: 'kmh',
+  kmh: 'kmh',
+  meters: 'm',
+  metres: 'm',
+  runs: 'run',
+  scored: 'score',
+  recorded: 'record',
+  yrs: 'year',
+  years: 'year',
+};
 
 // High-risk absolute quantifiers or gratuitous benefits often injected by LLM hallucinations
 const EXTREME_QUANTIFIERS = new Set([
@@ -113,7 +134,7 @@ function extractSubstantiveTokens(text: string): string[] {
   const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
   return words
     .filter((w) => w.length >= 2 && !STOPWORDS.has(w) && NUMBER_WORDS[w] === undefined && !/^\d+$/.test(w))
-    .map(stemWord);
+    .map((w) => TOKEN_ABBREVIATIONS[w] || stemWord(w));
 }
 
 // Verifies whether numbers, extreme quantifiers, clauses, and core concepts in a claim are attested in chunkContent
@@ -232,6 +253,11 @@ export async function citationVerificationNode(state: KnowraAgentState): Promise
     'insufficient evidence',
     'no relevant information found',
     'does not contain sufficient information',
+    'does not contain information about',
+    'not present in the document',
+    'not disclosed in',
+    'pending verification',
+    'cannot provide',
   ];
 
   // Evaluate cited sentences first so partial answers noting one gap while grounding another are preserved

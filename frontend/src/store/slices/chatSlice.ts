@@ -12,6 +12,7 @@ export interface ChatState {
   streamingCitations: CitationItem[];
   streamingGroundingScore: number;
   streamingGroundingWarning: string | null;
+  streamingIsSecurityFlagged: boolean;
   activeEvidence: CitationItem | null;
   isEvidenceDrawerOpen: boolean;
 }
@@ -25,6 +26,7 @@ const initialState: ChatState = {
   streamingCitations: [],
   streamingGroundingScore: 1.0,
   streamingGroundingWarning: null,
+  streamingIsSecurityFlagged: false,
   activeEvidence: null,
   isEvidenceDrawerOpen: false,
 };
@@ -51,6 +53,7 @@ export const chatSlice = createSlice({
       state.streamingCitations = [];
       state.streamingGroundingScore = 1.0;
       state.streamingGroundingWarning = null;
+      state.streamingIsSecurityFlagged = false;
     },
     appendStreamToken: (state, action: PayloadAction<string>) => {
       state.streamingText += action.payload;
@@ -61,11 +64,17 @@ export const chatSlice = createSlice({
         citations: CitationItem[];
         groundingScore: number;
         warning?: string | null;
+        verifiedAnswer?: string;
+        isSecurityFlagged?: boolean;
       }>
     ) => {
       state.streamingCitations = action.payload.citations;
       state.streamingGroundingScore = action.payload.groundingScore;
       state.streamingGroundingWarning = action.payload.warning || null;
+      state.streamingIsSecurityFlagged = Boolean(action.payload.isSecurityFlagged);
+      if (action.payload.verifiedAnswer && action.payload.verifiedAnswer.trim().length > 0) {
+        state.streamingText = action.payload.verifiedAnswer;
+      }
     },
     finalizeStream: (state, action: PayloadAction<{ id: string; conversationId: string }>) => {
       state.isStreaming = false;
@@ -78,12 +87,14 @@ export const chatSlice = createSlice({
         metadata: {
           groundingScore: state.streamingGroundingScore,
           groundingWarning: state.streamingGroundingWarning,
+          isSecurityFlagged: state.streamingIsSecurityFlagged,
         },
         createdAt: new Date().toISOString(),
       };
       state.messages.push(newAssistantMsg);
       state.streamingText = '';
       state.streamingCitations = [];
+      state.streamingIsSecurityFlagged = false;
     },
     openEvidenceDrawer: (state, action: PayloadAction<CitationItem>) => {
       state.activeEvidence = action.payload;

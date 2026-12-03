@@ -1,7 +1,7 @@
 // Grounded Q&A workbench with collapsible history, smart scroll, SSE streaming popover, and citation verification
 import React, { useEffect, useRef, useState } from 'react';
 import { KnowraMark } from '../assets/brand/KnowraMark.js';
-import { knowraApi, type DocumentItem } from '../services/api.js';
+import { knowraApi, type CitationItem, type DocumentItem } from '../services/api.js';
 import { useAppDispatch, useAppSelector } from '../store/index.js';
 import {
   addMessage,
@@ -60,6 +60,13 @@ function createMessageId(prefix: string): string {
     return `${prefix}-${crypto.randomUUID()}`;
   }
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// Resolves display chip number from backend citationTag (e.g. "[Evidence 2]" -> "2")
+// returns: string
+function getCitationChipNumber(citation: CitationItem, fallbackIdx: number): string {
+  const match = /\[Evidence\s+(\d+)\]/i.exec(citation.citationTag || '');
+  return match ? match[1] : String(fallbackIdx + 1);
 }
 
 // Parses inline bold syntax and [Evidence N] markers into accessible superscript chips
@@ -293,8 +300,16 @@ export const NeuralChatView: React.FC = () => {
             onToken: (token) => {
               dispatch(appendStreamToken(token));
             },
-            onCitations: (citations, score, _isGrounded, warning) => {
-              dispatch(setStreamCitations({ citations, groundingScore: score, warning }));
+            onCitations: (citations, score, _isGrounded, warning, verifiedAnswer, isSecurityFlagged) => {
+              dispatch(
+                setStreamCitations({
+                  citations,
+                  groundingScore: score,
+                  warning,
+                  verifiedAnswer,
+                  isSecurityFlagged,
+                })
+              );
             },
             onDone: (newConvId) => {
               dispatch(
@@ -362,6 +377,7 @@ export const NeuralChatView: React.FC = () => {
             metadata: {
               groundingScore: response.groundingScore,
               groundingWarning: response.groundingWarning,
+              isSecurityFlagged: response.isSecurityFlagged,
             },
             createdAt: new Date().toISOString(),
           })
@@ -627,13 +643,14 @@ export const NeuralChatView: React.FC = () => {
             <div className="mx-auto max-w-[72ch] space-y-6">
               {messages.map((msg) => {
                 const isUser = msg.role === 'user';
+                const isSecurityBlocked = Boolean(msg.metadata?.isSecurityFlagged);
                 const groundingScore =
                   typeof msg.metadata?.groundingScore === 'number'
                     ? msg.metadata.groundingScore
                     : null;
                 const scorePct =
                   groundingScore !== null ? Math.round(groundingScore * 100) : null;
-                const isVerified = groundingScore !== null && groundingScore >= 0.6;
+                const isVerified = !isSecurityBlocked && groundingScore !== null && groundingScore >= 0.6;
 
                 return (
                   <article key={msg.id} className="space-y-2">
@@ -671,35 +688,49 @@ export const NeuralChatView: React.FC = () => {
                         <div className="break-words">{renderFormattedMarkdown(msg.content)}</div>
                       )}
 
-                      {!isUser && (groundingScore !== null || (msg.citations && msg.citations.length > 0)) && (
+                      {!isUser && (groundingScore !== null || isSecurityBlocked || (msg.citations && msg.citations.length > 0)) && (
                         <div className="mt-4 space-y-3 border-t border-border pt-3">
-                          {groundingScore !== null && scorePct !== null && (
+                          {(groundingScore !== null && scorePct !== null) || isSecurityBlocked ? (
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-[180px] flex-1 max-w-xs">
-                                <span className="text-[11px] font-medium text-fg-muted">
-                                  Grounding
+                              {!isSecurityBlocked && groundingScore !== null && scorePct !== null ? (
+                                <div className="flex items-center gap-2 min-w-[180px] flex-1 max-w-xs">
+                                  <span className="text-[11px] font-medium text-fg-muted">
+                                    Grounding
+                                  </span>
+                                  <Progress
+                                    value={scorePct}
+                                    className="h-1.5 flex-1"
+                                    indicatorClassName={
+                                      isVerified ? 'bg-grounded' : 'bg-caution'
+                                    }
+                                  />
+                                  <span className="font-mono text-xs font-semibold text-fg tabular-nums">
+                                    {scorePct}%
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-[11px] font-medium text-blocked">
+                                  Input blocked by guardrails
                                 </span>
-                                <Progress
-                                  value={scorePct}
-                                  className="h-1.5 flex-1"
-                                  indicatorClassName={
-                                    isVerified ? 'bg-grounded' : 'bg-caution'
-                                  }
-                                />
-                                <span className="font-mono text-xs font-semibold text-fg tabular-nums">
-                                  {scorePct}%
-                                </span>
-                              </div>
-                              <Badge variant={isVerified ? 'grounded' : 'caution'}>
-                                {isVerified ? (
+                              )}
+                              <Badge variant={isSecurityBlocked ? 'blocked' : isVerified ? 'grounded' : 'caution'}>
+                                {isSecurityBlocked ? (
+                                  <BlockedIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                                ) : isVerified ? (
                                   <GroundedIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
                                 ) : (
                                   <CautionIcon size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
                                 )}
-                                <span>{isVerified ? 'Verified' : 'Partial grounding'}</span>
+                                <span>
+                                  {isSecurityBlocked
+                                    ? 'Blocked'
+                                    : isVerified
+                                      ? 'Verified'
+                                      : 'Partial grounding'}
+                                </span>
                               </Badge>
                             </div>
-                          )}
+                          ) : null}
 
                           {msg.citations && msg.citations.length > 0 && (
                             <div className="flex flex-wrap gap-1.5">
@@ -711,7 +742,7 @@ export const NeuralChatView: React.FC = () => {
                                   className="inline-flex min-h-[36px] md:min-h-[28px] items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-1 text-xs text-fg hover:border-accent hover:text-accent transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-accent cursor-pointer"
                                 >
                                   <sup className="font-mono text-[10px] font-semibold text-accent tabular-nums">
-                                    {cIdx + 1}
+                                    {getCitationChipNumber(citation, cIdx)}
                                   </sup>
                                   <span className="max-w-[180px] truncate font-medium">
                                     {citation.documentTitle || 'Source document'}
@@ -761,7 +792,7 @@ export const NeuralChatView: React.FC = () => {
                             className="inline-flex min-h-[36px] md:min-h-[28px] items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-1 text-xs text-fg hover:border-accent cursor-pointer"
                           >
                             <sup className="font-mono text-[10px] font-semibold text-accent tabular-nums">
-                              {idx + 1}
+                              {getCitationChipNumber(citation, idx)}
                             </sup>
                             <span className="max-w-[180px] truncate">{citation.documentTitle}</span>
                           </button>

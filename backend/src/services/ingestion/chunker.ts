@@ -269,10 +269,13 @@ function chunkTableBlock(
   const breadcrumb = formatHeadingBreadcrumb(block.metadata.headingPath, block.metadata.source);
   const childTarget = options.childChunkTargetTokens || DEFAULT_CHILD_TARGET_TOKENS;
   const maxHard = options.maxHardTokens || DEFAULT_MAX_HARD_TOKENS;
+  const tableTarget = options.childChunkTargetTokens
+    ? Math.min(maxHard, Math.max(childTarget * 2, 400))
+    : Math.min(maxHard, 650);
   const totalTokens = estimateTokenCount(block.content);
 
-  // Small table fits in a single table chunk
-  if (totalTokens <= Math.min(childTarget * 2, maxHard)) {
+  // Keep small and medium tables intact inside a single table chunk to avoid row loss on retrieval
+  if (totalTokens <= tableTarget) {
     const enrichedContent =
       options.enrichWithHeadingContext !== false
         ? enrichContentWithContext(block.content, breadcrumb)
@@ -297,7 +300,7 @@ function chunkTableBlock(
 
   // Fallback for single-line giant tables with no newlines: split cleanly by token window
   if (rawLines.length === 1) {
-    const slices = splitTextByExactTokens(rawLines[0], childTarget, 20);
+    const slices = splitTextByExactTokens(rawLines[0], tableTarget, 20);
     for (const slice of slices) {
       const enriched =
         options.enrichWithHeadingContext !== false
@@ -364,7 +367,7 @@ function chunkTableBlock(
         batchRows = [];
         batchTokens = headerTokens;
       }
-      const rowSlices = splitTextByExactTokens(row, childTarget, 10);
+      const rowSlices = splitTextByExactTokens(row, tableTarget, 10);
       for (const rs of rowSlices) {
         batchRows = [rs];
         pushBatch();
@@ -374,7 +377,7 @@ function chunkTableBlock(
       continue;
     }
 
-    if (batchTokens + rowTokens > childTarget && batchRows.length > 0) {
+    if (batchTokens + rowTokens > tableTarget && batchRows.length > 0) {
       pushBatch();
       batchRows = [];
       batchTokens = headerTokens;
